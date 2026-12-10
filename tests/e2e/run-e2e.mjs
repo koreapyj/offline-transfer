@@ -217,7 +217,107 @@ async function run() {
     assert(consoleErrors.length === 0, `Console errors: ${JSON.stringify(consoleErrors)}`);
     assert(failedRequests.length === 0, `Failed requests: ${JSON.stringify(failedRequests)}`);
 
-    console.log('[E2E] ALL OFFLINE, CSP, WORKER, AUDIOWORKLET & UI CHECKS PASSED!');
+    // 6. Permission-denied resilience & diagnostic log checks (still strictly offline)
+    const page2 = await context.newPage();
+    const page2Console = [];
+    const page2Errors = [];
+    page2.on('console', (msg) => {
+      page2Console.push({ type: msg.type(), text: msg.text() });
+    });
+    page2.on('pageerror', (err) => {
+      page2Errors.push(err.message);
+    });
+
+    await page2.goto(PREVIEW_URL, { waitUntil: 'domcontentloaded' });
+    await page2.waitForSelector('#start-transfer-btn');
+    await page2.evaluate(() => {
+      const rejectDenied = async () => {
+        throw new DOMException('Permission denied', 'NotAllowedError');
+      };
+      if (navigator.mediaDevices) {
+        Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
+          configurable: true,
+          value: rejectDenied,
+        });
+      }
+    });
+
+    // 6A. Sender Screen Optical + Auto Two-Way with mic denied -> One-Way Optical fallback & live canvas
+    await page2.setInputFiles('#file-input', {
+      name: 'sender-fallback.bin',
+      mimeType: 'application/octet-stream',
+      buffer: testBytes,
+    });
+    await page2.selectOption('#pairing-mode-select', 'auto');
+    await page2.click('#start-transfer-btn');
+    await page2.waitForSelector('#manual-tier-select', { timeout: 15000 });
+    await page2.waitForTimeout(350);
+
+    const optErrBox = await page2.$('#stage-error-box');
+    assert(optErrBox === null, 'Unexpected error box during Optical sender mic fallback');
+    const fallbackCanvasPixels = await page2.evaluate(() => {
+      const c = document.getElementById('optical-tx-canvas');
+      if (!c) return { exists: false, dark: 0 };
+      const ctx = c.getContext('2d');
+      const d = ctx.getImageData(0, 0, c.width, c.height).data;
+      let dark = 0;
+      for (let i = 0; i < d.length; i += 40) {
+        if (Math.max(d[i], d[i + 1], d[i + 2]) < 80) dark++;
+      }
+      return { exists: true, dark };
+    });
+    assert(
+      fallbackCanvasPixels.exists && fallbackCanvasPixels.dark > 50,
+      `Optical TX canvas missing or blank after Auto->One-Way fallback: ${JSON.stringify(fallbackCanvasPixels)}`
+    );
+    assert(
+      page2Console.some((m) => m.type === 'error' && m.text.includes('[NearWave][microphone]')),
+      `Expected [NearWave][microphone] console error, got: ${JSON.stringify(page2Console)}`
+    );
+    assert(
+      page2Console.some(
+        (m) =>
+          (m.type === 'warning' || m.type === 'warn') && m.text.includes('[NearWave][session]')
+      ),
+      `Expected [NearWave][session] console warning, got: ${JSON.stringify(page2Console)}`
+    );
+    await page2.click('#cancel-btn');
+
+    // 6B. Sender Audio Fax + Auto Two-Way with mic denied -> One-Way Audio Fax playback fallback
+    await page2.click('#medium-audio');
+    await page2.selectOption('#pairing-mode-select', 'auto');
+    await page2.click('#start-transfer-btn');
+    await page2.waitForSelector('#manual-tier-select', { timeout: 15000 });
+    await page2.waitForSelector('#audio-spectrogram');
+    await page2.waitForTimeout(300);
+
+    const audioTxErrBox = await page2.$('#stage-error-box');
+    assert(audioTxErrBox === null, 'Unexpected error box during Audio sender mic fallback');
+    await page2.click('#cancel-btn');
+
+    // 6C. Receiver Audio Fax with mic denied -> Explicit microphone error & Debug Log UI
+    await page2.click('#mode-receive');
+    await page2.click('#medium-audio');
+    await page2.selectOption('#pairing-mode-select', 'unidirectional');
+    await page2.click('#start-transfer-btn');
+    await page2.waitForSelector('#stage-error-box');
+    await page2.click('#error-debug-details summary');
+    await page2.waitForSelector('#error-debug-log');
+
+    const rxErrText = await page2.textContent('#stage-error-box');
+    const rxDebugLogText = await page2.textContent('#error-debug-log');
+    assert(
+      rxErrText && rxErrText.includes('Microphone permission denied'),
+      `Unexpected Audio RX permission error text: ${rxErrText}`
+    );
+    assert(
+      rxDebugLogText && rxDebugLogText.includes('[ERROR][microphone]'),
+      `Missing [ERROR][microphone] in UI Debug Log: ${rxDebugLogText}`
+    );
+    assert(page2Errors.length === 0, `Unexpected page2 runtime errors: ${JSON.stringify(page2Errors)}`);
+    await page2.close();
+
+    console.log('[E2E] ALL OFFLINE, CSP, WORKER, AUDIOWORKLET, FALLBACK & LOGGING CHECKS PASSED!');
   } catch (err) {
     console.error('[E2E] Diagnostic state:', {
       pageErrors,

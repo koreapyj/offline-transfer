@@ -1,4 +1,6 @@
+import { TaggedDeviceError } from '../audio/audio-engine';
 import { OpticalTier } from '../core/constants';
+import { inspectMediaEnvironment, logError, logInfo, logWarn } from '../core/logger';
 import type { WorkerDecodeRequest, WorkerDecodeResponse } from './optical-worker';
 
 export interface OpticalFrameEvent {
@@ -32,18 +34,60 @@ export class OpticalReceiver {
   async start(onFrame: (ev: OpticalFrameEvent) => void): Promise<void> {
     this.onFrame = onFrame;
     if (!navigator.mediaDevices?.getUserMedia) {
-      throw new Error('Camera API is not available in this browser.');
+      const err = new Error(
+        window.isSecureContext
+          ? 'Camera API is not available in this browser.'
+          : 'Camera API requires HTTPS or localhost.'
+      );
+      logError('camera', 'getUserMedia unavailable', err);
+      throw new TaggedDeviceError('camera', err, err.message);
     }
 
-    this.stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        facingMode: { ideal: 'environment' },
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-        frameRate: { ideal: 30 },
-      },
-    });
+    logInfo('camera', 'Requesting rear camera stream');
+    void inspectMediaEnvironment('camera');
+
+    try {
+      this.stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 30 },
+        },
+      });
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'OverconstrainedError' || name === 'NotFoundError' || name === 'TypeError') {
+        logWarn('camera', 'Preferred rear camera constraints failed, retrying generic video', err);
+        try {
+          this.stream = await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: true,
+          });
+        } catch (fallbackErr) {
+          logError('camera', 'Fallback camera getUserMedia failed', fallbackErr);
+          const fName = fallbackErr instanceof Error ? fallbackErr.name : 'Error';
+          const fMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+          throw new TaggedDeviceError(
+            'camera',
+            fallbackErr,
+            `Camera permission denied (${fName}: ${fMsg}). Allow camera access in browser/site settings.`
+          );
+        }
+      } else {
+        logError('camera', 'Camera getUserMedia failed', err);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        throw new TaggedDeviceError(
+          'camera',
+          err,
+          `Camera permission denied (${name || 'Error'}: ${errMsg}). Allow camera access in browser/site settings.`
+        );
+      }
+    }
+
+    const vTrack = this.stream.getVideoTracks()[0];
+    logInfo('camera', 'Camera stream active', vTrack?.getSettings());
 
     this.video.srcObject = this.stream;
     this.video.playsInline = true;
@@ -53,6 +97,12 @@ export class OpticalReceiver {
     this.worker = new Worker(new URL('./optical-worker.ts', import.meta.url), {
       type: 'module',
     });
+    this.worker.onerror = (ev) => {
+      logError('optical-worker', 'Worker runtime error', ev.message || ev);
+    };
+    this.worker.onmessageerror = (ev) => {
+      logError('optical-worker', 'Worker message serialization error', ev);
+    };
     this.worker.onmessage = (ev: MessageEvent<WorkerDecodeResponse>) => {
       this.workerBusy = false;
       const data = ev.data;

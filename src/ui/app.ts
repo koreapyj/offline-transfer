@@ -1,5 +1,6 @@
 import { AudioTier, OpticalTier, TransferMedium } from '../core/constants';
 import { EMOJI_PALETTE, randomEmojiIds } from '../core/emoji';
+import { formatLogsText } from '../core/logger';
 import {
   SessionSnapshot,
   TransferSession,
@@ -204,10 +205,66 @@ export class NearWaveApp {
     `;
   }
 
-  private renderActiveView(snap: SessionSnapshot): string {
+  private renderSasSlot(snap: SessionSnapshot): string {
+    const isCompleted = snap.phase === 'completed';
+    if (snap.sasEmojis.length === 0 || isCompleted) return '';
+    return `
+      <div class="nw-sas-box">
+        <div style="font-size:0.84rem;color:var(--ink-secondary)">Peer Verification Code</div>
+        <div class="nw-sas-emojis">
+          ${snap.sasEmojis
+            .map((e) => `<span title="${this.escapeHtml(e.label)}">${e.glyph}</span>`)
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  private renderStageActions(snap: SessionSnapshot): string {
     const isCompleted = snap.phase === 'completed';
     const isError = snap.phase === 'error';
     const isPairing = snap.phase === 'pairing' || snap.phase === 'negotiating';
+    const canRetryOneWay =
+      isError && this.pairing === 'auto' && (snap.medium === 'optical' || snap.role === 'send');
+
+    return `
+      <div class="nw-btn-group">
+        ${
+          isPairing
+            ? `<button id="fallback-unidirectional-btn" type="button" class="nw-secondary-btn">Start One-Way Now</button>`
+            : ''
+        }
+        ${
+          !isCompleted && !isError && !isPairing
+            ? `
+          <select id="manual-tier-select" class="nw-select" style="width:auto" aria-label="Select transfer profile">
+            ${renderTierSelectOptions(snap.medium, snap.activeTier)}
+          </select>
+          <button id="pause-btn" type="button" class="nw-secondary-btn">
+            ${snap.phase === 'paused' ? 'Resume' : 'Pause'}
+          </button>
+        `
+            : ''
+        }
+        ${
+          canRetryOneWay
+            ? `<button id="retry-unidirectional-btn" type="button" class="nw-secondary-btn">Try One-Way Direct</button>`
+            : ''
+        }
+      </div>
+      <div class="nw-btn-group">
+        ${
+          isCompleted || isError
+            ? `<button id="reset-btn" type="button" class="nw-secondary-btn">Send Another File</button>`
+            : `<button id="cancel-btn" type="button" class="nw-danger-btn">Cancel</button>`
+        }
+      </div>
+    `;
+  }
+
+  private renderActiveView(snap: SessionSnapshot): string {
+    const isCompleted = snap.phase === 'completed';
+    const isError = snap.phase === 'error';
     const tierClass = isCompleted
       ? 'is-done'
       : snap.controlTier !== 'ultrasonic' && snap.controlTier !== 'unidirectional'
@@ -254,20 +311,7 @@ export class NearWaveApp {
             : ''
         }
 
-        ${
-          snap.sasEmojis.length > 0 && !isCompleted
-            ? `
-          <div class="nw-sas-box">
-            <div style="font-size:0.84rem;color:var(--ink-secondary)">Peer Verification Code</div>
-            <div class="nw-sas-emojis">
-              ${snap.sasEmojis
-                .map((e) => `<span title="${e.label}">${e.glyph}</span>`)
-                .join('')}
-            </div>
-          </div>
-        `
-            : ''
-        }
+        <div id="stage-sas-slot">${this.renderSasSlot(snap)}</div>
 
         ${
           isCompleted
@@ -295,7 +339,16 @@ export class NearWaveApp {
 
         ${
           isError && snap.errorMessage
-            ? `<div id="stage-error-box" class="nw-error-box">${this.escapeHtml(snap.errorMessage)}</div>`
+            ? `
+          <div id="stage-error-box" class="nw-error-box">${this.escapeHtml(snap.errorMessage)}</div>
+          <details id="error-debug-details" class="nw-debug-details">
+            <summary>Debug Log</summary>
+            <pre id="error-debug-log" class="nw-debug-log">${this.escapeHtml(snap.debugLog || formatLogsText() || 'No diagnostic entries recorded.')}</pre>
+            <div class="nw-debug-actions">
+              <button id="copy-debug-log-btn" type="button" class="nw-secondary-btn">Copy Log</button>
+            </div>
+          </details>
+        `
             : ''
         }
 
@@ -319,33 +372,8 @@ export class NearWaveApp {
           </div>
         </div>
 
-        <div class="nw-stage-actions">
-          <div class="nw-btn-group">
-            ${
-              isPairing
-                ? `<button id="fallback-unidirectional-btn" type="button" class="nw-secondary-btn">Start One-Way Now</button>`
-                : ''
-            }
-            ${
-              !isCompleted && !isError && !isPairing
-                ? `
-              <select id="manual-tier-select" class="nw-select" style="width:auto" aria-label="Select transfer profile">
-                ${renderTierSelectOptions(snap.medium, snap.activeTier)}
-              </select>
-              <button id="pause-btn" type="button" class="nw-secondary-btn">
-                ${snap.phase === 'paused' ? 'Resume' : 'Pause'}
-              </button>
-            `
-                : ''
-            }
-          </div>
-          <div class="nw-btn-group">
-            ${
-              isCompleted || isError
-                ? `<button id="reset-btn" type="button" class="nw-secondary-btn">Send Another File</button>`
-                : `<button id="cancel-btn" type="button" class="nw-danger-btn">Cancel</button>`
-            }
-          </div>
+        <div id="stage-actions-bar" class="nw-stage-actions">
+          ${this.renderStageActions(snap)}
         </div>
       </section>
     `;
@@ -460,7 +488,7 @@ export class NearWaveApp {
     });
   }
 
-  private bindActiveEvents(snap: SessionSnapshot): void {
+  private bindStageActionEvents(): void {
     this.root.querySelector('#cancel-btn')?.addEventListener('click', () => {
       this.stopSpectrogram();
       this.session.reset();
@@ -488,6 +516,14 @@ export class NearWaveApp {
       void this.beginTransfer('unidirectional');
     });
 
+    this.root.querySelector('#retry-unidirectional-btn')?.addEventListener('click', () => {
+      void this.beginTransfer('unidirectional');
+    });
+  }
+
+  private bindActiveEvents(snap: SessionSnapshot): void {
+    this.bindStageActionEvents();
+
     this.root.querySelector('#download-file-btn')?.addEventListener('click', () => {
       if (!snap.receivedBlob) return;
       if (this.lastBlobUrl) URL.revokeObjectURL(this.lastBlobUrl);
@@ -497,6 +533,39 @@ export class NearWaveApp {
       a.download = snap.fileName || 'nearwave-file';
       a.click();
     });
+
+    this.root
+      .querySelector<HTMLButtonElement>('#copy-debug-log-btn')
+      ?.addEventListener('click', (e) => {
+        const btn = e.currentTarget as HTMLButtonElement;
+        const logText =
+          this.root.querySelector<HTMLElement>('#error-debug-log')?.textContent ??
+          snap.debugLog ??
+          formatLogsText();
+        if (!logText) return;
+        const markCopied = () => {
+          btn.textContent = 'Copied';
+          setTimeout(() => {
+            btn.textContent = 'Copy Log';
+          }, 1500);
+        };
+        const selectPre = () => {
+          const sel = window.getSelection();
+          const pre = this.root.querySelector('#error-debug-log');
+          if (sel && pre) {
+            const range = document.createRange();
+            range.selectNodeContents(pre);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+          markCopied();
+        };
+        if (navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(logText).then(markCopied).catch(selectPre);
+        } else {
+          selectPre();
+        }
+      });
 
     if (snap.medium === 'audio' && snap.phase !== 'completed' && snap.phase !== 'error') {
       this.startSpectrogram();
@@ -527,6 +596,8 @@ export class NearWaveApp {
       role: this.role,
       medium: this.medium,
       activeTier: initialTier,
+      errorMessage: null,
+      debugLog: '',
       statusText:
         pairingMode === 'unidirectional' ? 'Preparing transfer…' : 'Connecting to nearby device…',
     };
@@ -572,13 +643,9 @@ export class NearWaveApp {
       return;
     }
 
-    // Re-render full view on major phase transitions (completed / error / pairing -> transferring)
-    if (
-      snap.phase === 'completed' ||
-      snap.phase === 'error' ||
-      !statusEl ||
-      (snap.phase === 'transferring' && this.root.querySelector('#fallback-unidirectional-btn'))
-    ) {
+    // Re-render full view only on terminal phase transitions or initial mount;
+    // keep live <canvas>/<video> nodes mounted across pairing -> transferring.
+    if (snap.phase === 'completed' || snap.phase === 'error' || !statusEl) {
       this.root.innerHTML = `
         <div class="nw-shell">
           ${renderHeader(this.role)}
@@ -593,7 +660,13 @@ export class NearWaveApp {
     }
 
     statusEl.textContent = snap.statusText;
-    if (badgeEl) badgeEl.textContent = snap.tierLabel;
+    if (badgeEl) {
+      badgeEl.textContent = snap.tierLabel;
+      badgeEl.classList.toggle(
+        'is-fallback',
+        snap.controlTier !== 'ultrasonic' && snap.controlTier !== 'unidirectional'
+      );
+    }
     if (fillEl) fillEl.style.width = `${snap.progressPct}%`;
     if (progMeta) {
       progMeta.textContent =
@@ -606,6 +679,19 @@ export class NearWaveApp {
       speedMeta.textContent =
         (snap.bytesPerSec > 0 ? `${formatBytes(snap.bytesPerSec)}/s` : 'Measuring') +
         (snap.etaSec !== null ? ` · ETA ${formatDuration(snap.etaSec)}` : '');
+    }
+
+    const sasSlot = this.root.querySelector('#stage-sas-slot');
+    if (sasSlot) {
+      sasSlot.innerHTML = this.renderSasSlot(snap);
+    }
+
+    const actionsBar = this.root.querySelector('#stage-actions-bar');
+    const isPairing = snap.phase === 'pairing' || snap.phase === 'negotiating';
+    const hasFallbackBtn = Boolean(this.root.querySelector('#fallback-unidirectional-btn'));
+    if (actionsBar && isPairing !== hasFallbackBtn) {
+      actionsBar.innerHTML = this.renderStageActions(snap);
+      this.bindStageActionEvents();
     }
 
     const tierSelect = this.root.querySelector<HTMLSelectElement>('#manual-tier-select');

@@ -1,5 +1,6 @@
 import { OPTICAL_TIER_SPECS, OpticalTier } from '../core/constants';
 import { FountainEncoder, serializeDroplet } from '../core/fountain';
+import { logWarn } from '../core/logger';
 import { encodeColorGridFrame, renderColorGridToCanvas } from './color-grid';
 import { renderMultiQrToCanvas, renderSingleQrToCanvas } from './qr-codec';
 
@@ -137,8 +138,8 @@ export class OpticalSender {
       if ('wakeLock' in navigator && !this.wakeLock) {
         this.wakeLock = await navigator.wakeLock.request('screen');
       }
-    } catch {
-      // Optional API
+    } catch (err) {
+      logWarn('wakelock', 'Screen Wake Lock unavailable (continuing without it)', err);
     }
   }
 

@@ -1,4 +1,4 @@
-import { AudioEngine } from '../audio/audio-engine';
+import { AudioEngine, TaggedDeviceError } from '../audio/audio-engine';
 import { AudioDataReceiver, AudioDataSender } from '../audio/audio-transfer';
 import { ControlPlane } from '../control/control-plane';
 import { RateNegotiator } from '../control/negotiation';
@@ -39,6 +39,13 @@ import {
   serializeDroplet,
 } from '../core/fountain';
 import { CtrlMessage, CtrlMsgType, indexToTier, tierToIndex } from '../core/protocol';
+import {
+  clearLogs,
+  formatLogsText,
+  logError,
+  logInfo,
+  logWarn,
+} from '../core/logger';
 import {
   BinarySource,
   FileSegmentReader,
@@ -97,6 +104,7 @@ export interface SessionSnapshot {
   fileName: string;
   receivedBlob: Blob | null;
   errorMessage: string | null;
+  debugLog: string;
 }
 
 const MAGIC_MANIFEST = 0x4e4d; // 'NM'
@@ -261,6 +269,7 @@ export class TransferSession {
       fileName: '',
       receivedBlob: null,
       errorMessage: null,
+      debugLog: '',
     };
   }
 
@@ -295,6 +304,7 @@ export class TransferSession {
     }
   ): Promise<void> {
     this.stop();
+    clearLogs();
     this.aborted = false;
     this.paused = false;
     this.completedSegments.clear();
@@ -302,6 +312,11 @@ export class TransferSession {
     this.rxDecoders.clear();
     this.startedAt = performance.now();
     this.bytesAccum = 0;
+
+    logInfo(
+      'session',
+      `Starting session role=${config.role} medium=${config.medium} pairing=${config.pairing} file=${config.file ? `${config.file.name}(${config.file.size}B)` : 'none'}`
+    );
 
     const defaultTier: OpticalTier | AudioTier =
       config.initialTier ??
@@ -342,6 +357,7 @@ export class TransferSession {
       fileName: config.file ? config.file.name : '',
       receivedBlob: null,
       errorMessage: null,
+      debugLog: '',
     });
 
     try {
@@ -354,11 +370,13 @@ export class TransferSession {
       }
     } catch (err) {
       if (this.aborted) return;
+      logError('session', 'Transfer session failed', err);
       const msg = err instanceof Error ? err.message : String(err);
       this.emit({
         phase: 'error',
         statusText: 'An error occurred during connection or transfer.',
         errorMessage: msg,
+        debugLog: formatLogsText(),
       });
     }
   }
@@ -368,8 +386,17 @@ export class TransferSession {
     tier: OpticalTier | AudioTier,
     elements: { txCanvas?: HTMLCanvasElement | null; rxVideo?: HTMLVideoElement | null }
   ): Promise<void> {
+    logInfo('session', `Running unidirectional mode tier=${tier}`);
     if (config.role === 'send') {
       if (!config.file) throw new Error('Please select a file to send.');
+      if (config.medium === 'audio') {
+        if (!this.audioEngine) {
+          this.audioEngine = new AudioEngine();
+        }
+        if (!this.audioEngine.isPlaybackReady()) {
+          await this.audioEngine.ensureStarted(false);
+        }
+      }
       const source = config.file instanceof File ? fileToBinarySource(config.file) : config.file;
       this.salt = generateSalt16();
       this.keys = derivePskKeys(this.secretBytes!, this.salt);
@@ -398,10 +425,69 @@ export class TransferSession {
     elements: { txCanvas?: HTMLCanvasElement | null; rxVideo?: HTMLVideoElement | null }
   ): Promise<void> {
     this.audioEngine = new AudioEngine();
-    await this.audioEngine.ensureStarted(true);
+    try {
+      await this.audioEngine.ensureStarted(true);
+    } catch (err) {
+      if (config.medium === 'optical') {
+        this.audioEngine.dispose();
+        this.audioEngine = null;
+        logWarn(
+          'session',
+          'Microphone unavailable for ultrasonic handshake; falling back to One-Way Optical',
+          err
+        );
+        const fallbackTier: OpticalTier = 'qr-high';
+        this.negotiator?.forceTier(fallbackTier);
+        this.emit({
+          controlTier: 'unidirectional',
+          activeTier: fallbackTier,
+          tierLabel: getTierDisplayLabel('optical', fallbackTier),
+          statusText: 'Microphone unavailable — falling back to One-Way Optical…',
+        });
+        await this.runUnidirectional(
+          { ...config, pairing: 'unidirectional' },
+          fallbackTier,
+          elements
+        );
+        return;
+      }
+
+      if (
+        config.medium === 'audio' &&
+        config.role === 'send' &&
+        err instanceof TaggedDeviceError &&
+        err.source === 'microphone' &&
+        this.audioEngine.isPlaybackReady()
+      ) {
+        logWarn(
+          'session',
+          'Microphone unavailable for two-way audio; falling back to One-Way Audio Fax TX',
+          err
+        );
+        const fallbackTier: AudioTier = 'mfsk-safe';
+        this.negotiator?.forceTier(fallbackTier);
+        this.emit({
+          controlTier: 'unidirectional',
+          activeTier: fallbackTier,
+          tierLabel: getTierDisplayLabel('audio', fallbackTier),
+          statusText: 'Microphone unavailable — falling back to One-Way Audio Fax…',
+        });
+        await this.runUnidirectional(
+          { ...config, pairing: 'unidirectional' },
+          fallbackTier,
+          elements
+        );
+        return;
+      }
+
+      this.audioEngine.dispose();
+      this.audioEngine = null;
+      throw err;
+    }
 
     this.controlPlane = new ControlPlane(this.audioEngine, {
       onTierChange: (cTier) => {
+        logInfo('control', `Control tier changed to ${cTier}`);
         this.emit({ controlTier: cTier });
       },
       onMessage: (msg, snrDb) => {
@@ -418,13 +504,26 @@ export class TransferSession {
 
       if (cTier === 'qr') {
         // Auto fallback seamlessly to unidirectional if neither ultrasonic nor audible reached
+        logWarn('session', 'No acoustic handshake reply; switching to one-way direct');
+        this.controlPlane.dispose();
+        this.controlPlane = null;
+        if (config.medium === 'optical') {
+          this.audioEngine.dispose();
+          this.audioEngine = null;
+        } else {
+          this.audioEngine.closeMic();
+        }
+        const fallbackTier = config.medium === 'optical' ? 'qr-high' : 'mfsk-safe';
+        this.negotiator?.forceTier(fallbackTier);
         this.emit({
           controlTier: 'unidirectional',
+          activeTier: fallbackTier,
+          tierLabel: getTierDisplayLabel(config.medium, fallbackTier),
           statusText: 'No acoustic reply; starting one-way direct transfer.',
         });
         await this.runUnidirectional(
           { ...config, pairing: 'unidirectional' },
-          config.medium === 'optical' ? 'qr-high' : 'mfsk-safe',
+          fallbackTier,
           elements
         );
         return;
@@ -461,10 +560,12 @@ export class TransferSession {
           confirmA,
         });
       }
+      logInfo('session', `Key exchange completed (method=${method}, control=${cTier})`);
 
       // Probe optimal high-speed tier
       this.emit({ phase: 'negotiating', statusText: 'Probing fastest transfer profile…' });
       const lockedTier = await this.negotiateBestTierTx(config.medium, initialTier, elements);
+      logInfo('session', `Negotiated transfer tier=${lockedTier}`);
 
       await this.prepareSenderManifest(source, config.medium, lockedTier);
       this.emit({
@@ -728,6 +829,10 @@ export class TransferSession {
         : AUDIO_TIER_SPECS[tier as AudioTier].segmentSize;
 
     this.reader = new FileSegmentReader(source, segSize);
+    logInfo(
+      'file',
+      `Preparing manifest for "${source.name}" (${source.size}B, ${this.reader.totalSegments} segments, segSize=${segSize})`
+    );
     this.emit({
       totalBytes: source.size,
       totalSegments: this.reader.totalSegments,
@@ -736,6 +841,7 @@ export class TransferSession {
     });
 
     const sha256Hex = await this.reader.computeSha256Hex();
+    logInfo('file', `SHA-256 computed: ${sha256Hex.slice(0, 12)}…`);
     this.manifest = {
       name: source.name,
       mime: source.mime,
@@ -798,6 +904,7 @@ export class TransferSession {
     tier: OpticalTier,
     bidirectional: boolean
   ): void {
+    logInfo('optical-tx', `Starting Optical TX tier=${tier} bidirectional=${bidirectional}`);
     if (!this.opticalSender) {
       this.opticalSender = new OpticalSender(canvas, (st) => {
         if (this.paused) return;
@@ -892,6 +999,7 @@ export class TransferSession {
   }
 
   private async startAudioTxLoop(tier: AudioTier, bidirectional: boolean): Promise<void> {
+    logInfo('audio-tx', `Starting Audio TX tier=${tier} bidirectional=${bidirectional}`);
     if (!this.audioEngine) {
       this.audioEngine = new AudioEngine();
       await this.audioEngine.ensureStarted(false);
@@ -944,7 +1052,16 @@ export class TransferSession {
         this.emit({ bytesPerSec: speed });
       }
     };
-    void runPump();
+    void runPump().catch((err) => {
+      if (this.aborted) return;
+      logError('audio-tx', 'Audio transmit loop failed', err);
+      this.emit({
+        phase: 'error',
+        statusText: 'Audio transmission stopped unexpectedly.',
+        errorMessage: err instanceof Error ? err.message : String(err),
+        debugLog: formatLogsText(),
+      });
+    });
   }
 
   private async startOpticalRxLoop(
@@ -1069,11 +1186,13 @@ export class TransferSession {
           sessionId: this.keys.sessionId,
         });
       }
-    } catch {
+    } catch (err) {
+      logError('session', 'Failed to decrypt file manifest header', err);
       this.emit({
         phase: 'error',
         statusText: 'Password or emoji sequence does not match.',
         errorMessage: 'Failed to decrypt file manifest header.',
+        debugLog: formatLogsText(),
       });
       this.stopMediaOnly();
     }
@@ -1185,10 +1304,15 @@ export class TransferSession {
 
     const verified = await this.sink.verifySha256AndReadAll(this.manifest.sha256Hex);
     if (!verified.ok) {
+      logError(
+        'session',
+        `SHA-256 mismatch expected=${this.manifest.sha256Hex} actual=${verified.actualHex}`
+      );
       this.emit({
         phase: 'error',
         statusText: 'Integrity check failed.',
         errorMessage: 'SHA-256 checksum mismatch.',
+        debugLog: formatLogsText(),
       });
       return;
     }
@@ -1203,6 +1327,10 @@ export class TransferSession {
       });
     }
 
+    logInfo(
+      'session',
+      `Receive verified and completed: ${this.manifest.name} (${this.manifest.size}B)`
+    );
     this.emit({
       phase: 'completed',
       progressPct: 100,
@@ -1214,6 +1342,7 @@ export class TransferSession {
   }
 
   applyTierOverride(tier: OpticalTier | AudioTier, customFps?: number): void {
+    logInfo('session', `Tier switched to ${tier}`);
     this.negotiator?.forceTier(tier);
     if (this.snapshot.medium === 'optical') {
       const oTier = tier as OpticalTier;
@@ -1301,6 +1430,7 @@ export class TransferSession {
       sasEmojis: [],
       receivedBlob: null,
       errorMessage: null,
+      debugLog: '',
       statusText: 'Ready',
     });
   }

@@ -1,4 +1,5 @@
 import { IncrementalSha256 } from './crypto';
+import { logError } from './logger';
 
 export interface BinarySource {
   readonly size: number;
@@ -13,8 +14,16 @@ export function fileToBinarySource(file: File): BinarySource {
     name: file.name,
     mime: file.type || 'application/octet-stream',
     async sliceBytes(start: number, end: number): Promise<Uint8Array> {
-      const buf = await file.slice(start, end).arrayBuffer();
-      return new Uint8Array(buf);
+      try {
+        const buf = await file.slice(start, end).arrayBuffer();
+        return new Uint8Array(buf);
+      } catch (err) {
+        logError('file', `Failed to read "${file.name}" [${start}..${end}]`, err);
+        const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+        throw new Error(
+          `Failed to read selected file "${file.name}" (${detail}). Please re-select the file.`
+        );
+      }
     },
   };
 }
