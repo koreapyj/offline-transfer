@@ -224,6 +224,7 @@ export class NearWaveApp {
     const isCompleted = snap.phase === 'completed';
     const isError = snap.phase === 'error';
     const isPairing = snap.phase === 'pairing' || snap.phase === 'negotiating';
+    const canRetryPairing = isError && this.pairing === 'auto';
     const canRetryOneWay =
       isError && this.pairing === 'auto' && (snap.medium === 'optical' || snap.role === 'send');
 
@@ -247,8 +248,13 @@ export class NearWaveApp {
             : ''
         }
         ${
+          canRetryPairing
+            ? `<button id="retry-pairing-btn" type="button" class="nw-secondary-btn">Retry Pairing</button>`
+            : ''
+        }
+        ${
           canRetryOneWay
-            ? `<button id="retry-unidirectional-btn" type="button" class="nw-secondary-btn">Try One-Way Direct</button>`
+            ? `<button id="retry-unidirectional-btn" type="button" class="nw-secondary-btn">Switch to One-Way Direct</button>`
             : ''
         }
       </div>
@@ -514,6 +520,10 @@ export class NearWaveApp {
 
     this.root.querySelector('#fallback-unidirectional-btn')?.addEventListener('click', () => {
       void this.beginTransfer('unidirectional');
+    });
+
+    this.root.querySelector('#retry-pairing-btn')?.addEventListener('click', () => {
+      void this.beginTransfer('auto');
     });
 
     this.root.querySelector('#retry-unidirectional-btn')?.addEventListener('click', () => {

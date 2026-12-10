@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { AudioDataReceiver, modulateAudioTierPacket } from '../../src/audio/audio-transfer';
-import { BiquadFilter } from '../../src/audio/fft';
 import { ControlPlane } from '../../src/control/control-plane';
 import {
   AUDIBLE_CTRL_PROFILE,
@@ -56,21 +55,31 @@ function applyClockDrift(samples: Float32Array, ppm: number): Float32Array {
 }
 
 function lowpass15k(samples: Float32Array, sampleRate: number): Float32Array {
-  // Simple cascaded 2-tap + biquad lowpass cutting off >15kHz ultrasonic content
-  const out = new Float32Array(samples.length);
-  const rc = 1 / (2 * Math.PI * 11000);
-  const dt = 1 / sampleRate;
-  const alpha = dt / (rc + dt);
-  let y1 = 0;
-  let y2 = 0;
-  let y3 = 0;
-  for (let i = 0; i < samples.length; i++) {
-    y1 += alpha * (samples[i] - y1);
-    y2 += alpha * (y1 - y2);
-    y3 += alpha * (y2 - y3);
-    out[i] = y3;
+  // 65-tap Hamming windowed-sinc low-pass at 10.5 kHz (>50 dB stopband above 16 kHz, 0 dB < 5 kHz)
+  const taps = 65;
+  const half = (taps - 1) / 2;
+  const fc = 10500 / sampleRate;
+  const kernel = new Float32Array(taps);
+  let sum = 0;
+  for (let i = 0; i < taps; i++) {
+    const n = i - half;
+    const sinc = n === 0 ? 2 * fc : Math.sin(2 * Math.PI * fc * n) / (Math.PI * n);
+    const win = 0.54 - 0.46 * Math.cos((2 * Math.PI * i) / (taps - 1));
+    kernel[i] = sinc * win;
+    sum += kernel[i];
   }
-  return out;
+  for (let i = 0; i < taps; i++) kernel[i] /= sum;
+
+  const filtered = new Float32Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    let acc = 0;
+    const maxK = Math.min(taps - 1, i);
+    for (let k = 0; k <= maxK; k++) {
+      acc += kernel[k] * samples[i - k];
+    }
+    filtered[i] = acc;
+  }
+  return addAwgn(filtered, 0.015);
 }
 
 function wrapSilence(pcm: Float32Array, sampleRate: number): Float32Array {
@@ -199,24 +208,56 @@ describe('Acoustic Control & Data Modems', () => {
         },
       }
     );
-    // Start B listening on audible too when ultrasonic fails (auto-switch listener on B)
-    const audibleFallbackDemod = new FskDemodulator(AUDIBLE_CTRL_PROFILE, SR, (pkt) => {
-      // If peer switches to audible, switch planeB to audible and re-dispatch
-      planeB.setTier('audible');
-      void BiquadFilter;
-      void pkt;
-    });
-    const rawSub = (s: Float32Array) => audibleFallbackDemod.push(s);
-    listenersB.add(rawSub);
+    planeB.enableDualBandListen();
+    expect(planeB.getTier()).toBe('ultrasonic');
 
-    // Override B's fallback smoothly: run both ultrasonic & audible listeners in responder simulation
-    planeB.setTier('audible');
     // Connect A: tries ultrasonic first (fails due to 15kHz low-pass), then falls back to audible -> PONG!
     const negotiatedTier = await planeA.connect();
     expect(negotiatedTier).toBe('audible');
     expect(planeA.getTier()).toBe('audible');
+    expect(planeB.getTier()).toBe('audible');
 
     planeA.dispose();
     planeB.dispose();
-  }, 15000);
+  }, 20000);
+
+  it('enforces half-duplex mic mute during ControlPlane TX and starts reply timeout after TX finishes', async () => {
+    const events: string[] = [];
+    let plane!: ControlPlane;
+    const seq = 42;
+
+    plane = new ControlPlane({
+      sampleRate: SR,
+      setHalfDuplexMute: (muted) => {
+        events.push(muted ? 'mute:on' : 'mute:off');
+      },
+      play: async () => {
+        events.push('play:start');
+        await new Promise((r) => setTimeout(r, 300));
+        events.push('play:end');
+        // Deliver PONG 160ms after play ends (= 40ms after 120ms tail unmute completes).
+        // Total elapsed is ~460ms (>250ms), proving timer started only after send() finished.
+        setTimeout(() => {
+          plane.handleIncoming({
+            type: CtrlMsgType.PONG,
+            seq,
+            caps: 0x07,
+            sampleRateKhz: 48,
+          });
+        }, 160);
+      },
+      subscribe: () => () => {},
+    });
+
+    const pong = await plane.sendAndWait(
+      { type: CtrlMsgType.PING, seq, caps: 0x07, sampleRateKhz: 48 },
+      (m) => m.type === CtrlMsgType.PONG,
+      250,
+      0
+    );
+
+    expect(pong.type).toBe(CtrlMsgType.PONG);
+    expect(events).toEqual(['mute:on', 'play:start', 'play:end', 'mute:off']);
+    plane.dispose();
+  });
 });

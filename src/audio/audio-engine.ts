@@ -28,6 +28,7 @@ export class AudioEngine implements ControlAudioTransport {
   private ctx: AudioContext | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private analyser: AnalyserNode | null = null;
+  private silentGain: GainNode | null = null;
   private micStream: MediaStream | null = null;
   private micSource: MediaStreamAudioSourceNode | null = null;
   private readonly rxListeners = new Set<(samples: Float32Array) => void>();
@@ -157,8 +158,16 @@ export class AudioEngine implements ControlAudioTransport {
       this.analyser.fftSize = 1024;
       this.analyser.smoothingTimeConstant = 0.65;
 
+      this.silentGain = this.ctx.createGain();
+      this.silentGain.gain.value = 0;
+
+      // Only intentional TX PCM from workletNode goes to speakers
+      this.workletNode.connect(this.ctx.destination);
       this.workletNode.connect(this.analyser);
-      this.analyser.connect(this.ctx.destination);
+
+      // Pull analyser graph through a 0-gain sink so micSource -> analyser NEVER reaches speakers
+      this.analyser.connect(this.silentGain);
+      this.silentGain.connect(this.ctx.destination);
 
       this.workletNode.port.onmessage = (ev: MessageEvent) => {
         const msg = ev.data;
@@ -284,6 +293,10 @@ export class AudioEngine implements ControlAudioTransport {
     if (this.analyser) {
       this.analyser.disconnect();
       this.analyser = null;
+    }
+    if (this.silentGain) {
+      this.silentGain.disconnect();
+      this.silentGain = null;
     }
     if (this.ctx) {
       this.ctx.close().catch(() => {});

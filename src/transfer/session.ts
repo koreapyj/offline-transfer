@@ -44,7 +44,6 @@ import {
   formatLogsText,
   logError,
   logInfo,
-  logWarn,
 } from '../core/logger';
 import {
   BinarySource,
@@ -246,6 +245,7 @@ export class TransferSession {
   private roundRobinTimer: ReturnType<typeof setInterval> | null = null;
   private audioRxUnsub: (() => void) | null = null;
   private probeSuccessCount = 0;
+  private cancelPairingWait: (() => void) | null = null;
 
   constructor() {
     this.snapshot = {
@@ -428,60 +428,21 @@ export class TransferSession {
     try {
       await this.audioEngine.ensureStarted(true);
     } catch (err) {
-      if (config.medium === 'optical') {
-        this.audioEngine.dispose();
-        this.audioEngine = null;
-        logWarn(
-          'session',
-          'Microphone unavailable for ultrasonic handshake; falling back to One-Way Optical',
-          err
-        );
-        const fallbackTier: OpticalTier = 'qr-high';
-        this.negotiator?.forceTier(fallbackTier);
-        this.emit({
-          controlTier: 'unidirectional',
-          activeTier: fallbackTier,
-          tierLabel: getTierDisplayLabel('optical', fallbackTier),
-          statusText: 'Microphone unavailable — falling back to One-Way Optical…',
-        });
-        await this.runUnidirectional(
-          { ...config, pairing: 'unidirectional' },
-          fallbackTier,
-          elements
-        );
-        return;
-      }
-
-      if (
-        config.medium === 'audio' &&
-        config.role === 'send' &&
-        err instanceof TaggedDeviceError &&
-        err.source === 'microphone' &&
-        this.audioEngine.isPlaybackReady()
-      ) {
-        logWarn(
-          'session',
-          'Microphone unavailable for two-way audio; falling back to One-Way Audio Fax TX',
-          err
-        );
-        const fallbackTier: AudioTier = 'mfsk-safe';
-        this.negotiator?.forceTier(fallbackTier);
-        this.emit({
-          controlTier: 'unidirectional',
-          activeTier: fallbackTier,
-          tierLabel: getTierDisplayLabel('audio', fallbackTier),
-          statusText: 'Microphone unavailable — falling back to One-Way Audio Fax…',
-        });
-        await this.runUnidirectional(
-          { ...config, pairing: 'unidirectional' },
-          fallbackTier,
-          elements
-        );
-        return;
-      }
-
       this.audioEngine.dispose();
       this.audioEngine = null;
+
+      if (
+        err instanceof TaggedDeviceError &&
+        err.source === 'microphone' &&
+        (config.medium === 'optical' || config.role === 'send')
+      ) {
+        throw new TaggedDeviceError(
+          'microphone',
+          err,
+          `Microphone permission is required for Auto Two-Way handshake (${err.rawName}). Allow microphone access or click "Switch to One-Way Direct".`
+        );
+      }
+
       throw err;
     }
 
@@ -499,34 +460,33 @@ export class TransferSession {
       if (!config.file) throw new Error('Please select a file to send.');
       const source = config.file instanceof File ? fileToBinarySource(config.file) : config.file;
 
-      this.emit({ statusText: 'Waiting for ultrasonic peer (auto-switches to audible tone)…' });
-      const cTier = await this.controlPlane.connect();
-
-      if (cTier === 'qr') {
-        // Auto fallback seamlessly to unidirectional if neither ultrasonic nor audible reached
-        logWarn('session', 'No acoustic handshake reply; switching to one-way direct');
-        this.controlPlane.dispose();
-        this.controlPlane = null;
-        if (config.medium === 'optical') {
-          this.audioEngine.dispose();
-          this.audioEngine = null;
-        } else {
-          this.audioEngine.closeMic();
-        }
-        const fallbackTier = config.medium === 'optical' ? 'qr-high' : 'mfsk-safe';
-        this.negotiator?.forceTier(fallbackTier);
+      const deadline = performance.now() + 45000;
+      let connectedTier: ControlTier = 'qr';
+      let attempt = 1;
+      while (performance.now() < deadline) {
+        if (this.aborted || !this.controlPlane) return;
         this.emit({
-          controlTier: 'unidirectional',
-          activeTier: fallbackTier,
-          tierLabel: getTierDisplayLabel(config.medium, fallbackTier),
-          statusText: 'No acoustic reply; starting one-way direct transfer.',
+          statusText: `Waiting for receiver handshake… (attempt ${attempt}, ultrasonic → audible)`,
         });
-        await this.runUnidirectional(
-          { ...config, pairing: 'unidirectional' },
-          fallbackTier,
-          elements
+        logInfo('session', `Handshake attempt ${attempt}`);
+        const cTier = await this.controlPlane.connect();
+        if (cTier === 'ultrasonic' || cTier === 'audible') {
+          connectedTier = cTier;
+          break;
+        }
+        attempt++;
+      }
+
+      if (this.aborted) return;
+
+      if (connectedTier !== 'ultrasonic' && connectedTier !== 'audible') {
+        this.controlPlane?.dispose();
+        this.controlPlane = null;
+        this.audioEngine?.dispose();
+        this.audioEngine = null;
+        throw new Error(
+          'No receiver responded to the handshake. Make sure the receiver is listening nearby with volume up, or click "Switch to One-Way Direct".'
         );
-        return;
       }
 
       // Perform Key Exchange (SPAKE2 or ECDH)
@@ -538,7 +498,7 @@ export class TransferSession {
           { type: CtrlMsgType.ECDH_A, seq: this.controlPlane.allocSeq(), pubKey: ecdh.publicKey },
           (m): m is Extract<CtrlMessage, { type: CtrlMsgType.ECDH_B }> =>
             m.type === CtrlMsgType.ECDH_B,
-          3000,
+          4500,
           2
         );
         this.keys = ecdh.deriveKeys(res.pubKey);
@@ -549,7 +509,7 @@ export class TransferSession {
           { type: CtrlMsgType.SPAKE2_A, seq: this.controlPlane.allocSeq(), point: spake.msgA },
           (m): m is Extract<CtrlMessage, { type: CtrlMsgType.SPAKE2_B }> =>
             m.type === CtrlMsgType.SPAKE2_B,
-          3500,
+          5500,
           2
         );
         const { keys, confirmA } = spake.finish(resB.point, resB.confirmB);
@@ -560,7 +520,7 @@ export class TransferSession {
           confirmA,
         });
       }
-      logInfo('session', `Key exchange completed (method=${method}, control=${cTier})`);
+      logInfo('session', `Key exchange completed (method=${method}, control=${connectedTier})`);
 
       // Probe optimal high-speed tier
       this.emit({ phase: 'negotiating', statusText: 'Probing fastest transfer profile…' });
@@ -581,23 +541,30 @@ export class TransferSession {
         await this.startAudioTxLoop(lockedTier as AudioTier, true);
       }
     } else {
-      // Receiver listens for PING & SPAKE2/ECDH
+      // Receiver listens simultaneously on ultrasonic and audible control bands
       this.emit({ statusText: 'Listening for sender handshake…' });
       const method = config.keyMethod ?? 'spake2';
       let spakeResp: Spake2Responder | null = null;
       let ecdhResp: EcdhSession | null = null;
 
-      // Also listen on audible if ultrasonic PING doesn't arrive
-      const cTierHint = this.audioEngine.sampleRate >= 42000 ? 'ultrasonic' : 'audible';
-      this.controlPlane.setTier(cTierHint);
+      this.controlPlane.enableDualBandListen();
 
       // Wait for SPAKE2/ECDH completion via ControlPlane event loop
       await new Promise<void>((resolve, reject) => {
+        const prevHandler = this.onRxPairingMessage;
         const timer = setTimeout(() => {
+          this.onRxPairingMessage = prevHandler;
+          this.cancelPairingWait = null;
           reject(new Error('Connection timed out waiting for peer.'));
         }, 45000);
 
-        const prevHandler = this.onRxPairingMessage;
+        this.cancelPairingWait = () => {
+          clearTimeout(timer);
+          this.onRxPairingMessage = prevHandler;
+          this.cancelPairingWait = null;
+          resolve();
+        };
+
         this.onRxPairingMessage = async (msg) => {
           try {
             if (msg.type === CtrlMsgType.PING) {
@@ -620,6 +587,7 @@ export class TransferSession {
               this.keys = spakeResp.verifyConfirmA(msg.confirmA);
               clearTimeout(timer);
               this.onRxPairingMessage = prevHandler;
+              this.cancelPairingWait = null;
               resolve();
             } else if (msg.type === CtrlMsgType.ECDH_A) {
               ecdhResp = new EcdhSession('responder');
@@ -632,14 +600,20 @@ export class TransferSession {
               });
               clearTimeout(timer);
               this.onRxPairingMessage = prevHandler;
+              this.cancelPairingWait = null;
               resolve();
             }
           } catch (e) {
             clearTimeout(timer);
+            this.onRxPairingMessage = prevHandler;
+            this.cancelPairingWait = null;
             reject(e);
           }
         };
       });
+
+      this.cancelPairingWait = null;
+      if (this.aborted) return;
 
       this.emit({ phase: 'negotiating', statusText: 'Measuring channel quality…' });
       if (config.medium === 'optical') {
@@ -741,7 +715,7 @@ export class TransferSession {
             },
             (m): m is Extract<CtrlMessage, { type: CtrlMsgType.PROBE_RES }> =>
               m.type === CtrlMsgType.PROBE_RES,
-            1800,
+            3200,
             1
           );
           const evalRes = this.negotiator.applyProbeResult({
@@ -778,37 +752,45 @@ export class TransferSession {
         const tier = this.negotiator.getCurrentTier() as AudioTier;
         const tierIdx = this.negotiator.getCurrentTierIndex();
         this.audioSender.setTier(tier);
-        try {
-          const probeWait = this.controlPlane.waitFor(
-            (m): m is Extract<CtrlMessage, { type: CtrlMsgType.PROBE_RES }> =>
-              m.type === CtrlMsgType.PROBE_RES,
-            2000
-          );
-          await this.controlPlane.send({
-            type: CtrlMsgType.PROBE_REQ,
-            seq: this.controlPlane.allocSeq(),
-            medium: 'audio',
-            tierIndex: tierIdx,
-            fps: 0,
-          });
-          await this.audioSender.sendPacket(encodeProbePacket(tierIdx));
-          const res = await probeWait;
-          const evalRes = this.negotiator.applyProbeResult({
-            ok: res.ok,
-            decodeRate: res.ok ? 0.9 : 0.1,
-            qualityScore: res.qualityScore,
-            measuredFps: 0,
-          });
-          if (evalRes.locked) return evalRes.decision.tier;
-        } catch {
-          const evalRes = this.negotiator.applyProbeResult({
-            ok: false,
-            decodeRate: 0,
-            qualityScore: 0,
-            measuredFps: 0,
-          });
-          if (evalRes.locked) return evalRes.decision.tier;
+        let probeRes: Extract<CtrlMessage, { type: CtrlMsgType.PROBE_RES }> | null = null;
+        for (let attempt = 0; attempt <= 1 && !this.aborted; attempt++) {
+          let probeWait: Promise<Extract<CtrlMessage, { type: CtrlMsgType.PROBE_RES }>> | null = null;
+          try {
+            await this.controlPlane.send({
+              type: CtrlMsgType.PROBE_REQ,
+              seq: this.controlPlane.allocSeq(),
+              medium: 'audio',
+              tierIndex: tierIdx,
+              fps: 0,
+            });
+            probeWait = this.controlPlane.waitFor(
+              (m): m is Extract<CtrlMessage, { type: CtrlMsgType.PROBE_RES }> =>
+                m.type === CtrlMsgType.PROBE_RES,
+              3200
+            );
+            await this.audioSender.sendPacket(encodeProbePacket(tierIdx));
+            probeRes = await probeWait;
+            break;
+          } catch {
+            probeWait?.catch(() => {});
+          }
         }
+        const evalRes = this.negotiator.applyProbeResult(
+          probeRes
+            ? {
+                ok: probeRes.ok,
+                decodeRate: probeRes.ok ? 0.9 : 0.1,
+                qualityScore: probeRes.qualityScore,
+                measuredFps: 0,
+              }
+            : {
+                ok: false,
+                decodeRate: 0,
+                qualityScore: 0,
+                measuredFps: 0,
+              }
+        );
+        if (evalRes.locked) return evalRes.decision.tier;
       }
       return this.negotiator.getCurrentTier();
     }
@@ -1396,6 +1378,8 @@ export class TransferSession {
   stop(): void {
     this.aborted = true;
     this.paused = false;
+    this.cancelPairingWait?.();
+    this.cancelPairingWait = null;
     this.stopMediaOnly();
     this.controlPlane?.dispose();
     this.controlPlane = null;

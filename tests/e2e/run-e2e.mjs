@@ -242,7 +242,7 @@ async function run() {
       }
     });
 
-    // 6A. Sender Screen Optical + Auto Two-Way with mic denied -> One-Way Optical fallback & live canvas
+    // 6A. Sender Screen Optical + Auto Two-Way with mic denied -> Blocks unsolicited TX & requires explicit One-Way switch
     await page2.setInputFiles('#file-input', {
       name: 'sender-fallback.bin',
       mimeType: 'application/octet-stream',
@@ -250,11 +250,36 @@ async function run() {
     });
     await page2.selectOption('#pairing-mode-select', 'auto');
     await page2.click('#start-transfer-btn');
+    await page2.waitForSelector('#stage-error-box', { timeout: 15000 });
+    await page2.click('#error-debug-details summary');
+    await page2.waitForSelector('#error-debug-log');
+
+    const optErrText = await page2.textContent('#stage-error-box');
+    const optDebugLogText = await page2.textContent('#error-debug-log');
+    assert(
+      optErrText && optErrText.includes('Auto Two-Way'),
+      `Expected Auto Two-Way pairing error box on Optical sender, got: ${optErrText}`
+    );
+    assert(
+      optDebugLogText && optDebugLogText.includes('[ERROR][microphone]'),
+      `Expected [ERROR][microphone] in Optical sender Debug Log, got: ${optDebugLogText}`
+    );
+    assert(
+      (await page2.$('#optical-tx-canvas')) === null,
+      'Unsolicited Optical TX canvas should NOT render when two-way pairing fails'
+    );
+    assert(
+      page2Console.some((m) => m.type === 'error' && m.text.includes('[NearWave][microphone]')),
+      `Expected [NearWave][microphone] console error, got: ${JSON.stringify(page2Console)}`
+    );
+
+    // Explicitly switch to One-Way Direct from error screen -> live QR canvas renders cleanly
+    await page2.click('#retry-unidirectional-btn');
+    await page2.waitForSelector('#optical-tx-canvas', { timeout: 15000 });
     await page2.waitForSelector('#manual-tier-select', { timeout: 15000 });
     await page2.waitForTimeout(350);
 
-    const optErrBox = await page2.$('#stage-error-box');
-    assert(optErrBox === null, 'Unexpected error box during Optical sender mic fallback');
+    assert((await page2.$('#stage-error-box')) === null, 'Unexpected error box after explicit One-Way Optical switch');
     const fallbackCanvasPixels = await page2.evaluate(() => {
       const c = document.getElementById('optical-tx-canvas');
       if (!c) return { exists: false, dark: 0 };
@@ -268,31 +293,29 @@ async function run() {
     });
     assert(
       fallbackCanvasPixels.exists && fallbackCanvasPixels.dark > 50,
-      `Optical TX canvas missing or blank after Auto->One-Way fallback: ${JSON.stringify(fallbackCanvasPixels)}`
-    );
-    assert(
-      page2Console.some((m) => m.type === 'error' && m.text.includes('[NearWave][microphone]')),
-      `Expected [NearWave][microphone] console error, got: ${JSON.stringify(page2Console)}`
-    );
-    assert(
-      page2Console.some(
-        (m) =>
-          (m.type === 'warning' || m.type === 'warn') && m.text.includes('[NearWave][session]')
-      ),
-      `Expected [NearWave][session] console warning, got: ${JSON.stringify(page2Console)}`
+      `Optical TX canvas missing or blank after Switch to One-Way Direct: ${JSON.stringify(fallbackCanvasPixels)}`
     );
     await page2.click('#cancel-btn');
 
-    // 6B. Sender Audio Fax + Auto Two-Way with mic denied -> One-Way Audio Fax playback fallback
+    // 6B. Sender Audio Fax + Auto Two-Way with mic denied -> Blocks unsolicited TX until Switch to One-Way Direct
     await page2.click('#medium-audio');
     await page2.selectOption('#pairing-mode-select', 'auto');
     await page2.click('#start-transfer-btn');
+    await page2.waitForSelector('#stage-error-box', { timeout: 15000 });
+
+    const audioErrText = await page2.textContent('#stage-error-box');
+    assert(
+      audioErrText && audioErrText.includes('Auto Two-Way'),
+      `Expected Auto Two-Way error box on Audio sender, got: ${audioErrText}`
+    );
+
+    await page2.click('#retry-unidirectional-btn');
     await page2.waitForSelector('#manual-tier-select', { timeout: 15000 });
     await page2.waitForSelector('#audio-spectrogram');
     await page2.waitForTimeout(300);
 
     const audioTxErrBox = await page2.$('#stage-error-box');
-    assert(audioTxErrBox === null, 'Unexpected error box during Audio sender mic fallback');
+    assert(audioTxErrBox === null, 'Unexpected error box after explicit One-Way Audio switch');
     await page2.click('#cancel-btn');
 
     // 6C. Receiver Audio Fax with mic denied -> Explicit microphone error & Debug Log UI
