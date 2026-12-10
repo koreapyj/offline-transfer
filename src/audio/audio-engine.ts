@@ -1,26 +1,28 @@
-import { ControlAudioTransport } from '../control/control-plane';
+import { ControlAudioTransport } from "../control/control-plane";
 import {
   describeError,
   inspectMediaEnvironment,
   logError,
   logInfo,
   logWarn,
-} from '../core/logger';
+} from "../core/logger";
 
 export class TaggedDeviceError extends Error {
-  readonly source: 'microphone' | 'camera' | 'audio-worklet' | 'audio-context';
+  readonly source: "microphone" | "camera" | "audio-worklet" | "audio-context";
   readonly rawName: string;
 
   constructor(
-    source: 'microphone' | 'camera' | 'audio-worklet' | 'audio-context',
+    source: "microphone" | "camera" | "audio-worklet" | "audio-context",
     cause: unknown,
-    message: string
+    message: string,
   ) {
     super(message);
     this.name =
-      cause instanceof Error && cause.name ? cause.name : 'DevicePermissionError';
+      cause instanceof Error && cause.name
+        ? cause.name
+        : "DevicePermissionError";
     this.source = source;
-    this.rawName = cause instanceof Error ? cause.name : 'UnknownError';
+    this.rawName = cause instanceof Error ? cause.name : "UnknownError";
   }
 }
 
@@ -59,40 +61,73 @@ export class AudioEngine implements ControlAudioTransport {
     this.micOpened = false;
   }
 
+  /** Attach a microphone stream that was acquired elsewhere (e.g. combined camera+mic request). */
+  attachMicStream(stream: MediaStream): void {
+    if (!this.ctx || !this.workletNode) {
+      for (const t of stream.getTracks()) t.stop();
+      throw new TaggedDeviceError(
+        "audio-worklet",
+        new Error("Audio graph not initialized"),
+        "Audio processor is not ready.",
+      );
+    }
+    this.closeMic();
+    this.micStream = stream;
+    this.micSource = this.ctx.createMediaStreamSource(stream);
+    this.micSource.connect(this.workletNode);
+    if (this.analyser) this.micSource.connect(this.analyser);
+    this.micOpened = true;
+    logInfo(
+      "audio-engine",
+      "Microphone active (pre-acquired)",
+      stream.getAudioTracks()[0]?.getSettings(),
+    );
+  }
+
   async ensureStarted(withMic = false): Promise<void> {
     // Initiate AudioContext resume AND getUserMedia synchronously inside the user gesture
     // before awaiting AudioWorklet module loading.
     if (!this.ctx) {
       const AudioCtx =
         window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
       if (!AudioCtx) {
-        const err = new Error('Web Audio API is not supported in this browser.');
-        logError('audio-context', 'AudioContext missing', err);
-        throw new TaggedDeviceError('audio-context', err, err.message);
+        const err = new Error(
+          "Web Audio API is not supported in this browser.",
+        );
+        logError("audio-context", "AudioContext missing", err);
+        throw new TaggedDeviceError("audio-context", err, err.message);
       }
-      this.ctx = new AudioCtx({ latencyHint: 'interactive' });
-      logInfo('audio-context', `Created AudioContext (sampleRate=${this.ctx.sampleRate})`);
+      this.ctx = new AudioCtx({ latencyHint: "interactive" });
+      logInfo(
+        "audio-context",
+        `Created AudioContext (sampleRate=${this.ctx.sampleRate})`,
+      );
     }
 
     const resumePromise =
-      this.ctx.state === 'suspended'
+      this.ctx.state === "suspended"
         ? this.ctx.resume().catch((err) => {
-            logError('audio-context', 'AudioContext.resume() failed', err);
+            logError("audio-context", "AudioContext.resume() failed", err);
             throw new TaggedDeviceError(
-              'audio-context',
+              "audio-context",
               err,
-              `Audio output activation failed (${describeError(err)}).`
+              `Audio output activation failed (${describeError(err)}).`,
             );
           })
         : Promise.resolve();
 
     const micPromise =
-      withMic && !this.micOpened ? this.requestRawMicStream() : Promise.resolve(null);
+      withMic && !this.micOpened
+        ? this.requestRawMicStream()
+        : Promise.resolve(null);
 
-    const workletPromise = !this.workletNode ? this.initWorkletGraph() : Promise.resolve();
+    const workletPromise = !this.workletNode
+      ? this.initWorkletGraph()
+      : Promise.resolve();
 
-    void inspectMediaEnvironment('audio-engine');
+    void inspectMediaEnvironment("audio-engine");
 
     const [resumeRes, workletRes, micRes] = await Promise.allSettled([
       resumePromise,
@@ -100,21 +135,21 @@ export class AudioEngine implements ControlAudioTransport {
       micPromise,
     ]);
 
-    if (resumeRes.status === 'rejected') {
-      if (micRes.status === 'fulfilled' && micRes.value) {
+    if (resumeRes.status === "rejected") {
+      if (micRes.status === "fulfilled" && micRes.value) {
         for (const t of micRes.value.getTracks()) t.stop();
       }
       throw resumeRes.reason;
     }
 
-    if (workletRes.status === 'rejected') {
-      if (micRes.status === 'fulfilled' && micRes.value) {
+    if (workletRes.status === "rejected") {
+      if (micRes.status === "fulfilled" && micRes.value) {
         for (const t of micRes.value.getTracks()) t.stop();
       }
       throw workletRes.reason;
     }
 
-    if (micRes.status === 'rejected') {
+    if (micRes.status === "rejected") {
       throw micRes.reason;
     }
 
@@ -128,7 +163,7 @@ export class AudioEngine implements ControlAudioTransport {
       }
       this.micOpened = true;
       const track = stream.getAudioTracks()[0];
-      logInfo('audio-engine', 'Microphone active', track?.getSettings());
+      logInfo("audio-engine", "Microphone active", track?.getSettings());
     } else if (stream) {
       for (const t of stream.getTracks()) t.stop();
     }
@@ -139,16 +174,16 @@ export class AudioEngine implements ControlAudioTransport {
     if (!this.ctx.audioWorklet) {
       const err = new Error(
         window.isSecureContext
-          ? 'AudioWorklet is unavailable in this browser.'
-          : 'AudioWorklet requires HTTPS or localhost.'
+          ? "AudioWorklet is unavailable in this browser."
+          : "AudioWorklet requires HTTPS or localhost.",
       );
-      logError('audio-worklet', 'audioWorklet unavailable', err);
-      throw new TaggedDeviceError('audio-worklet', err, err.message);
+      logError("audio-worklet", "audioWorklet unavailable", err);
+      throw new TaggedDeviceError("audio-worklet", err, err.message);
     }
 
     try {
-      await this.ctx.audioWorklet.addModule('./worklets/pcm-bridge.js');
-      this.workletNode = new AudioWorkletNode(this.ctx, 'pcm-bridge', {
+      await this.ctx.audioWorklet.addModule("./worklets/pcm-bridge.js");
+      this.workletNode = new AudioWorkletNode(this.ctx, "pcm-bridge", {
         numberOfInputs: 1,
         numberOfOutputs: 1,
         outputChannelCount: [1],
@@ -172,22 +207,26 @@ export class AudioEngine implements ControlAudioTransport {
       this.workletNode.port.onmessage = (ev: MessageEvent) => {
         const msg = ev.data;
         if (!msg) return;
-        if (msg.type === 'rx' && msg.samples instanceof Float32Array) {
+        if (msg.type === "rx" && msg.samples instanceof Float32Array) {
           for (const listener of this.rxListeners) {
             listener(msg.samples);
           }
-        } else if (msg.type === 'txIdle') {
+        } else if (msg.type === "txIdle") {
           const waiters = this.txIdleWaiters.splice(0);
           for (const w of waiters) w();
         }
       };
-      logInfo('audio-worklet', 'Loaded pcm-bridge AudioWorklet');
+      logInfo("audio-worklet", "Loaded pcm-bridge AudioWorklet");
     } catch (err) {
-      logError('audio-worklet', 'Failed to initialize pcm-bridge AudioWorklet', err);
-      throw new TaggedDeviceError(
-        'audio-worklet',
+      logError(
+        "audio-worklet",
+        "Failed to initialize pcm-bridge AudioWorklet",
         err,
-        `Audio processor initialization failed (${describeError(err)}).`
+      );
+      throw new TaggedDeviceError(
+        "audio-worklet",
+        err,
+        `Audio processor initialization failed (${describeError(err)}).`,
       );
     }
   }
@@ -196,14 +235,14 @@ export class AudioEngine implements ControlAudioTransport {
     if (!navigator.mediaDevices?.getUserMedia) {
       const err = new Error(
         window.isSecureContext
-          ? 'Microphone API is not available in this browser.'
-          : 'Microphone API requires HTTPS or localhost.'
+          ? "Microphone API is not available in this browser."
+          : "Microphone API requires HTTPS or localhost.",
       );
-      logError('microphone', 'getUserMedia unavailable', err);
-      throw new TaggedDeviceError('microphone', err, err.message);
+      logError("microphone", "getUserMedia unavailable", err);
+      throw new TaggedDeviceError("microphone", err, err.message);
     }
 
-    logInfo('microphone', 'Requesting raw microphone stream');
+    logInfo("microphone", "Requesting raw microphone stream");
     try {
       return await navigator.mediaDevices.getUserMedia({
         video: false,
@@ -215,29 +254,44 @@ export class AudioEngine implements ControlAudioTransport {
         },
       });
     } catch (err) {
-      const name = err instanceof Error ? err.name : '';
-      if (name === 'OverconstrainedError' || name === 'TypeError') {
-        logWarn('microphone', 'Raw audio constraints unsupported, retrying basic audio', err);
+      const name = err instanceof Error ? err.name : "";
+      if (name === "OverconstrainedError" || name === "TypeError") {
+        logWarn(
+          "microphone",
+          "Raw audio constraints unsupported, retrying basic audio",
+          err,
+        );
         try {
-          return await navigator.mediaDevices.getUserMedia({ video: false, audio: true });
+          return await navigator.mediaDevices.getUserMedia({
+            video: false,
+            audio: true,
+          });
         } catch (fallbackErr) {
-          logError('microphone', 'Fallback microphone getUserMedia failed', fallbackErr);
-          const fName = fallbackErr instanceof Error ? fallbackErr.name : 'Error';
-          const fMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
-          throw new TaggedDeviceError(
-            'microphone',
+          logError(
+            "microphone",
+            "Fallback microphone getUserMedia failed",
             fallbackErr,
-            `Microphone permission denied (${fName}: ${fMsg}). Allow microphone access in browser settings or switch to One-Way Direct mode.`
+          );
+          const fName =
+            fallbackErr instanceof Error ? fallbackErr.name : "Error";
+          const fMsg =
+            fallbackErr instanceof Error
+              ? fallbackErr.message
+              : String(fallbackErr);
+          throw new TaggedDeviceError(
+            "microphone",
+            fallbackErr,
+            `Microphone permission denied (${fName}: ${fMsg}). Allow microphone access in browser settings or switch to One-Way Direct mode.`,
           );
         }
       }
 
-      logError('microphone', 'Microphone getUserMedia failed', err);
+      logError("microphone", "Microphone getUserMedia failed", err);
       const errMsg = err instanceof Error ? err.message : String(err);
       throw new TaggedDeviceError(
-        'microphone',
+        "microphone",
         err,
-        `Microphone permission denied (${name || 'Error'}: ${errMsg}). Allow microphone access in browser settings or switch to One-Way Direct mode.`
+        `Microphone permission denied (${name || "Error"}: ${errMsg}). Allow microphone access in browser settings or switch to One-Way Direct mode.`,
       );
     }
   }
@@ -247,7 +301,7 @@ export class AudioEngine implements ControlAudioTransport {
   }
 
   setHalfDuplexMute(muted: boolean): void {
-    this.workletNode?.port.postMessage({ type: 'setRxMuted', muted });
+    this.workletNode?.port.postMessage({ type: "setRxMuted", muted });
   }
 
   async play(samples: Float32Array): Promise<void> {
@@ -258,12 +312,14 @@ export class AudioEngine implements ControlAudioTransport {
     const donePromise = new Promise<void>((resolve) => {
       this.txIdleWaiters.push(resolve);
     });
-    this.workletNode!.port.postMessage({ type: 'tx', samples: copy }, [copy.buffer]);
+    this.workletNode!.port.postMessage({ type: "tx", samples: copy }, [
+      copy.buffer,
+    ]);
     await donePromise;
   }
 
   clearTx(): void {
-    this.workletNode?.port.postMessage({ type: 'clearTx' });
+    this.workletNode?.port.postMessage({ type: "clearTx" });
     const waiters = this.txIdleWaiters.splice(0);
     for (const w of waiters) w();
   }

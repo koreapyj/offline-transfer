@@ -280,10 +280,39 @@ async function run() {
     // 5. Exercise Optical Receive mode offline (verifies Worker module loads under strict CSP)
     await page.click('#mode-receive');
     await page.click('#medium-optical');
+
+    // 5A. Auto Two-Way: camera must be live and verified BEFORE the acoustic handshake
+    await page.selectOption('#pairing-mode-select', 'auto');
+    await page.click('#start-transfer-btn');
+    await page.waitForSelector('#optical-rx-video');
+    await page.waitForFunction(
+      () => {
+        const v = document.getElementById('optical-rx-video');
+        const status = document.getElementById('stage-status-text')?.textContent || '';
+        return v && v.readyState >= 2 && v.videoWidth > 0 && status.includes('Camera ready');
+      },
+      null,
+      { timeout: 10000 }
+    );
+    assert(
+      (await page.$('#stage-error-box')) === null,
+      'Unexpected error box during Receiver Optical Auto pre-handshake camera check'
+    );
+    await page.click('#cancel-btn');
+
+    // 5B. One-Way Direct receive: camera preview yields frames
     await page.selectOption('#pairing-mode-select', 'unidirectional');
     await page.click('#start-transfer-btn');
     await page.waitForSelector('#optical-rx-video');
-    await page.waitForTimeout(500);
+    await page.waitForFunction(
+      () => {
+        const v = document.getElementById('optical-rx-video');
+        return v && v.readyState >= 2 && v.videoWidth > 0;
+      },
+      null,
+      { timeout: 10000 }
+    );
+    await page.waitForTimeout(300);
     await page.click('#cancel-btn');
 
     const pageCspViolations = await page.evaluate(() => window.__nwCspViolations || []);
@@ -308,7 +337,12 @@ async function run() {
     await page2.goto(PREVIEW_URL, { waitUntil: 'domcontentloaded' });
     await page2.waitForSelector('#start-transfer-btn');
     await page2.evaluate(() => {
-      const rejectDenied = async () => {
+      window.__gumCalls = [];
+      const rejectDenied = async (constraints) => {
+        window.__gumCalls.push({
+          audio: Boolean(constraints && constraints.audio),
+          video: Boolean(constraints && constraints.video),
+        });
         throw new DOMException('Permission denied', 'NotAllowedError');
       };
       if (navigator.mediaDevices) {
@@ -413,6 +447,41 @@ async function run() {
     assert(
       rxDebugLogText && rxDebugLogText.includes('[ERROR][microphone]'),
       `Missing [ERROR][microphone] in UI Debug Log: ${rxDebugLogText}`
+    );
+    await page2.click('#reset-btn');
+    await page2.waitForSelector('#start-transfer-btn');
+
+    // 6D. Receiver Optical + Auto Two-Way with permissions denied -> ONE combined camera+mic
+    // request, explicit error, and debug log entry (no silent hang)
+    await page2.evaluate(() => {
+      window.__gumCalls = [];
+    });
+    await page2.click('#mode-receive');
+    await page2.click('#medium-optical');
+    await page2.selectOption('#pairing-mode-select', 'auto');
+    await page2.click('#start-transfer-btn');
+    await page2.waitForSelector('#stage-error-box', { timeout: 15000 });
+    await page2.click('#error-debug-details summary');
+    await page2.waitForSelector('#error-debug-log');
+
+    const gumCalls = await page2.evaluate(() => window.__gumCalls);
+    const optRxErrText = await page2.textContent('#stage-error-box');
+    const optRxDebugText = await page2.textContent('#error-debug-log');
+    assert(
+      gumCalls.length > 0 && gumCalls[0].audio && gumCalls[0].video,
+      `Expected first getUserMedia call to request camera+mic together, got: ${JSON.stringify(gumCalls)}`
+    );
+    assert(
+      optRxErrText && optRxErrText.includes('Camera or microphone permission denied'),
+      `Unexpected Optical RX auto error text: ${optRxErrText}`
+    );
+    assert(
+      optRxDebugText && optRxDebugText.includes('[ERROR][camera]'),
+      `Missing [ERROR][camera] in Optical RX Debug Log: ${optRxDebugText}`
+    );
+    assert(
+      (await page2.$('#retry-unidirectional-btn')) !== null,
+      'Expected Switch to One-Way Direct button on Optical RX auto error'
     );
     assert(page2Errors.length === 0, `Unexpected page2 runtime errors: ${JSON.stringify(page2Errors)}`);
     await page2.close();
