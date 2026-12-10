@@ -1,6 +1,6 @@
 import { OPTICAL_TIER_SPECS, OpticalTier } from '../core/constants';
 import { FountainEncoder, serializeDroplet } from '../core/fountain';
-import { logWarn } from '../core/logger';
+import { logError, logWarn } from '../core/logger';
 import { encodeColorGridFrame, renderColorGridToCanvas } from './color-grid';
 import { renderMultiQrToCanvas, renderSingleQrToCanvas } from './qr-codec';
 
@@ -54,9 +54,9 @@ export class OpticalSender {
       const mat = encodeColorGridFrame(payload, tier, this.frameParity);
       renderColorGridToCanvas(mat, this.ctx, w, h);
     } else if (tier === 'qr-safe') {
-      renderSingleQrToCanvas(payload, this.ctx, w, h, 'M');
+      renderSingleQrToCanvas(payload, this.ctx, w, h, 'M', 10);
     } else {
-      renderSingleQrToCanvas(payload, this.ctx, w, h, 'L');
+      renderSingleQrToCanvas(payload, this.ctx, w, h, 'L', tier === 'qr-high' ? 14 : 10);
     }
   }
 
@@ -65,7 +65,7 @@ export class OpticalSender {
     const w = this.canvas.width;
     const h = this.canvas.height;
     if (tier === 'multi-qr') {
-      renderMultiQrToCanvas([probeTag, probeTag, probeTag, probeTag], this.ctx, w, h);
+      renderMultiQrToCanvas([probeTag, probeTag, probeTag, probeTag], this.ctx, w, h, 10);
     } else {
       this.renderSinglePayload(probeTag, tier);
     }
@@ -104,17 +104,21 @@ export class OpticalSender {
         this.lastDrawAt = now;
         const data = this.payloadProvider?.();
         if (data) {
-          if (Array.isArray(data)) {
-            renderMultiQrToCanvas(data, this.ctx, this.canvas.width, this.canvas.height);
-          } else {
-            this.renderSinglePayload(data, this.tier);
+          try {
+            if (Array.isArray(data)) {
+              renderMultiQrToCanvas(data, this.ctx, this.canvas.width, this.canvas.height, 10);
+            } else {
+              this.renderSinglePayload(data, this.tier);
+            }
+            this.framesEmitted++;
+            this.onStats?.({
+              tier: this.tier,
+              fps: this.fps,
+              framesEmitted: this.framesEmitted,
+            });
+          } catch (err) {
+            logError('optical-tx', 'Failed to render optical frame', err);
           }
-          this.framesEmitted++;
-          this.onStats?.({
-            tier: this.tier,
-            fps: this.fps,
-            framesEmitted: this.framesEmitted,
-          });
         }
       }
       this.rafId = requestAnimationFrame(tick);

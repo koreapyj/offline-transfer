@@ -290,7 +290,7 @@ export class NearWaveApp {
           !isCompleted && !isError && snap.medium === 'optical' && snap.role === 'send'
             ? `
           <div class="nw-optical-frame">
-            <canvas id="optical-tx-canvas" class="nw-optical-canvas" width="680" height="680"></canvas>
+            <canvas id="optical-tx-canvas" class="nw-optical-canvas" width="720" height="720"></canvas>
           </div>
         `
             : ''

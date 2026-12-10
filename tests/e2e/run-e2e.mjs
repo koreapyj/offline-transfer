@@ -159,6 +159,49 @@ async function run() {
     await page.click('#start-transfer-btn');
 
     await page.waitForSelector('#optical-tx-canvas');
+
+    // Wait for first QR frame (manifest) in default qr-high, then verify geometry matches later data frames
+    await page.waitForFunction(() => {
+      const c = document.getElementById('optical-tx-canvas');
+      if (!c) return false;
+      const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+      let dark = 0;
+      for (let i = 0; i < d.length; i += 64) {
+        if (d[i] < 100 && d[i + 1] < 100 && d[i + 2] < 100) dark++;
+      }
+      return dark > 50;
+    }, { timeout: 15000 });
+
+    const measureQrBounds = async () => page.evaluate(() => {
+      const c = document.getElementById('optical-tx-canvas');
+      const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+      let minX = c.width, maxX = -1, minY = c.height, maxY = -1;
+      for (let y = 0; y < c.height; y++) {
+        for (let x = 0; x < c.width; x++) {
+          const i = (y * c.width + x) * 4;
+          if (d[i] < 200 || d[i + 1] < 200 || d[i + 2] < 200) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      return { minX, maxX, minY, maxY };
+    });
+
+    const qrBox1 = await measureQrBounds();
+    await page.waitForTimeout(850);
+    const qrBox2 = await measureQrBounds();
+    console.log('[E2E] qr-high bounds check:', { qrBox1, qrBox2 });
+    assert(
+      Math.abs(qrBox1.minX - qrBox2.minX) <= 1 &&
+        Math.abs(qrBox1.maxX - qrBox2.maxX) <= 1 &&
+        Math.abs(qrBox1.minY - qrBox2.minY) <= 1 &&
+        Math.abs(qrBox1.maxY - qrBox2.maxY) <= 1,
+      `qr-high QR geometry jumped between manifest & data frames: ${JSON.stringify({ qrBox1, qrBox2 })}`
+    );
+
     // Switch to high-speed Color Grid to verify colorful canvas rendering & screenshot
     await page.selectOption('#manual-tier-select', 'color-ultra');
     await page.waitForTimeout(400);
@@ -185,11 +228,45 @@ async function run() {
       fullPage: true,
     });
 
-    // Switch dynamically to multi-qr and qr-safe while streaming offline
+    // Switch dynamically to multi-qr -> verify 4 quadrants render with 0 dark pixels in 24px center gutter
     await page.selectOption('#manual-tier-select', 'multi-qr');
-    await page.waitForTimeout(250);
+    await page.waitForTimeout(550);
+    const multiQrCheck = await page.evaluate(() => {
+      const c = document.getElementById('optical-tx-canvas');
+      const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+      const midX = Math.floor(c.width / 2);
+      const midY = Math.floor(c.height / 2);
+      let centerDark = 0;
+      for (let y = 0; y < c.height; y++) {
+        for (let x = midX - 12; x < midX + 12; x++) {
+          const i = (y * c.width + x) * 4;
+          if (d[i] < 200 || d[i + 1] < 200 || d[i + 2] < 200) centerDark++;
+        }
+      }
+      for (let y = midY - 12; y < midY + 12; y++) {
+        for (let x = 0; x < c.width; x++) {
+          const i = (y * c.width + x) * 4;
+          if (d[i] < 200 || d[i + 1] < 200 || d[i + 2] < 200) centerDark++;
+        }
+      }
+      const quads = [0, 0, 0, 0];
+      for (let y = 0; y < c.height; y += 4) {
+        for (let x = 0; x < c.width; x += 4) {
+          const i = (y * c.width + x) * 4;
+          if (d[i] < 80 && d[i + 1] < 80 && d[i + 2] < 80) {
+            const qi = (y >= midY ? 2 : 0) + (x >= midX ? 1 : 0);
+            quads[qi]++;
+          }
+        }
+      }
+      return { centerDark, quads };
+    });
+    console.log('[E2E] Multi-QR gutter check:', multiQrCheck);
+    assert(multiQrCheck.centerDark === 0, `Multi-QR center gutter has dark pixels: ${multiQrCheck.centerDark}`);
+    assert(multiQrCheck.quads.every((q) => q > 20), `Multi-QR missing quadrant data: ${JSON.stringify(multiQrCheck.quads)}`);
+
     await page.selectOption('#manual-tier-select', 'qr-safe');
-    await page.waitForTimeout(250);
+    await page.waitForTimeout(350);
     await page.click('#cancel-btn');
 
     // 4. Exercise Audio Fax mode offline (verifies AudioWorklet ./worklets/pcm-bridge.js loads under strict CSP)

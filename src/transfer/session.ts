@@ -246,6 +246,11 @@ export class TransferSession {
   private audioRxUnsub: (() => void) | null = null;
   private probeSuccessCount = 0;
   private cancelPairingWait: (() => void) | null = null;
+  private runGen = 0;
+
+  private isStale(gen: number): boolean {
+    return this.aborted || this.runGen !== gen;
+  }
 
   constructor() {
     this.snapshot = {
@@ -304,6 +309,7 @@ export class TransferSession {
     }
   ): Promise<void> {
     this.stop();
+    const gen = ++this.runGen;
     clearLogs();
     this.aborted = false;
     this.paused = false;
@@ -364,12 +370,12 @@ export class TransferSession {
       this.secretBytes = encodeSecretBytes(config.secret);
 
       if (config.pairing === 'unidirectional') {
-        await this.runUnidirectional(config, defaultTier, elements);
+        await this.runUnidirectional(config, defaultTier, elements, gen);
       } else {
-        await this.runBidirectional(config, defaultTier, elements);
+        await this.runBidirectional(config, defaultTier, elements, gen);
       }
     } catch (err) {
-      if (this.aborted) return;
+      if (this.isStale(gen)) return;
       logError('session', 'Transfer session failed', err);
       const msg = err instanceof Error ? err.message : String(err);
       this.emit({
@@ -384,7 +390,8 @@ export class TransferSession {
   private async runUnidirectional(
     config: SessionConfig,
     tier: OpticalTier | AudioTier,
-    elements: { txCanvas?: HTMLCanvasElement | null; rxVideo?: HTMLVideoElement | null }
+    elements: { txCanvas?: HTMLCanvasElement | null; rxVideo?: HTMLVideoElement | null },
+    gen = this.runGen
   ): Promise<void> {
     logInfo('session', `Running unidirectional mode tier=${tier}`);
     if (config.role === 'send') {
@@ -395,12 +402,14 @@ export class TransferSession {
         }
         if (!this.audioEngine.isPlaybackReady()) {
           await this.audioEngine.ensureStarted(false);
+          if (this.isStale(gen)) return;
         }
       }
       const source = config.file instanceof File ? fileToBinarySource(config.file) : config.file;
       this.salt = generateSalt16();
       this.keys = derivePskKeys(this.secretBytes!, this.salt);
       await this.prepareSenderManifest(source, config.medium, tier, this.salt);
+      if (this.isStale(gen)) return;
 
       if (config.medium === 'optical') {
         if (!elements.txCanvas) throw new Error('Optical display canvas not found.');
@@ -422,7 +431,8 @@ export class TransferSession {
   private async runBidirectional(
     config: SessionConfig,
     initialTier: OpticalTier | AudioTier,
-    elements: { txCanvas?: HTMLCanvasElement | null; rxVideo?: HTMLVideoElement | null }
+    elements: { txCanvas?: HTMLCanvasElement | null; rxVideo?: HTMLVideoElement | null },
+    gen = this.runGen
   ): Promise<void> {
     this.audioEngine = new AudioEngine();
     try {
@@ -430,6 +440,7 @@ export class TransferSession {
     } catch (err) {
       this.audioEngine.dispose();
       this.audioEngine = null;
+      if (this.isStale(gen)) return;
 
       if (
         err instanceof TaggedDeviceError &&
@@ -445,6 +456,8 @@ export class TransferSession {
 
       throw err;
     }
+
+    if (this.isStale(gen)) return;
 
     this.controlPlane = new ControlPlane(this.audioEngine, {
       onTierChange: (cTier) => {
@@ -464,12 +477,13 @@ export class TransferSession {
       let connectedTier: ControlTier = 'qr';
       let attempt = 1;
       while (performance.now() < deadline) {
-        if (this.aborted || !this.controlPlane) return;
+        if (this.isStale(gen) || !this.controlPlane) return;
         this.emit({
           statusText: `Waiting for receiver handshake… (attempt ${attempt}, ultrasonic → audible)`,
         });
         logInfo('session', `Handshake attempt ${attempt}`);
         const cTier = await this.controlPlane.connect();
+        if (this.isStale(gen)) return;
         if (cTier === 'ultrasonic' || cTier === 'audible') {
           connectedTier = cTier;
           break;
@@ -477,7 +491,7 @@ export class TransferSession {
         attempt++;
       }
 
-      if (this.aborted) return;
+      if (this.isStale(gen)) return;
 
       if (connectedTier !== 'ultrasonic' && connectedTier !== 'audible') {
         this.controlPlane?.dispose();
@@ -501,6 +515,7 @@ export class TransferSession {
           4500,
           2
         );
+        if (this.isStale(gen)) return;
         this.keys = ecdh.deriveKeys(res.pubKey);
         this.emit({ sasEmojis: deriveSasEmojis(this.keys.sasBytes, 4) });
       } else {
@@ -512,6 +527,7 @@ export class TransferSession {
           5500,
           2
         );
+        if (this.isStale(gen)) return;
         const { keys, confirmA } = spake.finish(resB.point, resB.confirmB);
         this.keys = keys;
         await this.controlPlane.send({
@@ -519,15 +535,19 @@ export class TransferSession {
           seq: this.controlPlane.allocSeq(),
           confirmA,
         });
+        if (this.isStale(gen)) return;
       }
       logInfo('session', `Key exchange completed (method=${method}, control=${connectedTier})`);
 
       // Probe optimal high-speed tier
       this.emit({ phase: 'negotiating', statusText: 'Probing fastest transfer profile…' });
       const lockedTier = await this.negotiateBestTierTx(config.medium, initialTier, elements);
+      if (this.isStale(gen)) return;
       logInfo('session', `Negotiated transfer tier=${lockedTier}`);
 
       await this.prepareSenderManifest(source, config.medium, lockedTier);
+      if (this.isStale(gen)) return;
+
       this.emit({
         phase: 'transferring',
         activeTier: lockedTier,
@@ -613,7 +633,7 @@ export class TransferSession {
       });
 
       this.cancelPairingWait = null;
-      if (this.aborted) return;
+      if (this.isStale(gen)) return;
 
       this.emit({ phase: 'negotiating', statusText: 'Measuring channel quality…' });
       if (config.medium === 'optical') {
@@ -841,11 +861,14 @@ export class TransferSession {
   }
 
   private async loadSenderSegment(segIndex: number): Promise<void> {
+    const gen = this.runGen;
     if (!this.reader || !this.keys || !this.manifest) return;
     this.currentSegIndex = segIndex;
     const plainSeg = await this.reader.readSegment(segIndex);
+    if (this.isStale(gen) || !this.reader || !this.keys || !this.manifest) return;
     const isLast = segIndex === this.reader.totalSegments - 1;
     const cipherSeg = await encryptSegment(this.keys, segIndex, isLast, plainSeg);
+    if (this.isStale(gen) || !this.reader || !this.keys || !this.manifest) return;
 
     const tier = this.snapshot.activeTier;
     const blockSize =
@@ -887,33 +910,32 @@ export class TransferSession {
     bidirectional: boolean
   ): void {
     logInfo('optical-tx', `Starting Optical TX tier=${tier} bidirectional=${bidirectional}`);
-    if (!this.opticalSender) {
-      this.opticalSender = new OpticalSender(canvas, (st) => {
-        if (this.paused) return;
-        const elapsed = Math.max(0.5, (performance.now() - this.startedAt) / 1000);
-        const estBytes =
-          bidirectional && this.reader
-            ? Math.min(
-                this.snapshot.totalBytes,
-                this.txAckedSegs.size * this.reader.segmentSize
-              )
-            : Math.min(
-                this.snapshot.totalBytes,
-                Math.round(st.framesEmitted * OPTICAL_TIER_SPECS[st.tier].blockSize * 0.85)
-              );
-        const speed = Math.round(estBytes / elapsed);
-        const eta =
-          speed > 0 && this.snapshot.totalBytes > estBytes
-            ? Math.ceil((this.snapshot.totalBytes - estBytes) / speed)
-            : null;
-        this.emit({
-          fps: st.fps,
-          bytesTransferred: estBytes,
-          bytesPerSec: speed,
-          etaSec: eta,
-        });
+    this.opticalSender?.stop();
+    this.opticalSender = new OpticalSender(canvas, (st) => {
+      if (this.paused) return;
+      const elapsed = Math.max(0.5, (performance.now() - this.startedAt) / 1000);
+      const estBytes =
+        bidirectional && this.reader
+          ? Math.min(
+              this.snapshot.totalBytes,
+              this.txAckedSegs.size * this.reader.segmentSize
+            )
+          : Math.min(
+              this.snapshot.totalBytes,
+              Math.round(st.framesEmitted * OPTICAL_TIER_SPECS[st.tier].blockSize * 0.85)
+            );
+      const speed = Math.round(estBytes / elapsed);
+      const eta =
+        speed > 0 && this.snapshot.totalBytes > estBytes
+          ? Math.ceil((this.snapshot.totalBytes - estBytes) / speed)
+          : null;
+      this.emit({
+        fps: st.fps,
+        bytesTransferred: estBytes,
+        bytesPerSec: speed,
+        etaSec: eta,
       });
-    }
+    });
 
     this.opticalSender.setConfig(tier, OPTICAL_TIER_SPECS[tier].targetFps);
     let tickCount = 0;
@@ -1331,7 +1353,7 @@ export class TransferSession {
       const fps = customFps ?? OPTICAL_TIER_SPECS[oTier].targetFps;
       this.opticalSender?.setConfig(oTier, fps);
       if (this.snapshot.role === 'send' && this.reader && this.keys) {
-        void this.loadSenderSegment(this.currentSegIndex);
+        this.activeFountainEnc = null;
       }
       this.emit({
         activeTier: oTier,
@@ -1339,6 +1361,9 @@ export class TransferSession {
         fps,
         statusText: `Switched to ${getTierDisplayLabel('optical', oTier)}`,
       });
+      if (this.snapshot.role === 'send' && this.reader && this.keys) {
+        void this.loadSenderSegment(this.currentSegIndex);
+      }
     } else {
       const aTier = tier as AudioTier;
       this.audioSender?.setTier(aTier);
@@ -1376,6 +1401,7 @@ export class TransferSession {
   }
 
   stop(): void {
+    this.runGen++;
     this.aborted = true;
     this.paused = false;
     this.cancelPairingWait?.();

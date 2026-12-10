@@ -9,11 +9,22 @@ export interface QrRenderSpec {
   data: Uint8Array;
 }
 
-export function createQrMatrix(payload: Uint8Array, ecLevel: QrEcLevel = 'L'): QrRenderSpec {
+export function createQrMatrix(
+  payload: Uint8Array,
+  ecLevel: QrEcLevel = 'L',
+  minVersion?: number
+): QrRenderSpec {
   const b45 = base45Encode(payload);
-  const qr = QRCode.create([{ mode: 'alphanumeric', data: b45 }], {
+  const auto = QRCode.create([{ mode: 'alphanumeric', data: b45 }], {
     errorCorrectionLevel: ecLevel,
   });
+  const qr =
+    minVersion && auto.version < minVersion
+      ? QRCode.create([{ mode: 'alphanumeric', data: b45 }], {
+          errorCorrectionLevel: ecLevel,
+          version: minVersion,
+        })
+      : auto;
   return {
     size: qr.modules.size,
     data: qr.modules.data,
@@ -28,12 +39,20 @@ export function drawQrMatrixToCanvas(
   boxWidth: number,
   boxHeight: number
 ): void {
-  const quiet = 3;
   const side = Math.min(boxWidth, boxHeight);
+  let quiet = 4;
+  if (Math.floor(side / (spec.size + quiet * 2)) < 1) {
+    quiet = 2;
+  }
   const modPx = Math.max(1, Math.floor(side / (spec.size + quiet * 2)));
   const totalPx = spec.size * modPx;
   const offX = Math.floor(x + (boxWidth - totalPx) / 2);
   const offY = Math.floor(y + (boxHeight - totalPx) / 2);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x, y, boxWidth, boxHeight);
+  ctx.clip();
 
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(x, y, boxWidth, boxHeight);
@@ -47,6 +66,7 @@ export function drawQrMatrixToCanvas(
       }
     }
   }
+  ctx.restore();
 }
 
 export function renderSingleQrToCanvas(
@@ -54,9 +74,10 @@ export function renderSingleQrToCanvas(
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   width: number,
   height: number,
-  ecLevel: QrEcLevel = 'L'
+  ecLevel: QrEcLevel = 'L',
+  minVersion?: number
 ): void {
-  const spec = createQrMatrix(payload, ecLevel);
+  const spec = createQrMatrix(payload, ecLevel, minVersion);
   drawQrMatrixToCanvas(spec, ctx, 0, 0, width, height);
 }
 
@@ -64,23 +85,25 @@ export function renderMultiQrToCanvas(
   payloads: readonly Uint8Array[],
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   width: number,
-  height: number
+  height: number,
+  minVersion = 10
 ): void {
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, width, height);
 
-  const halfW = Math.floor(width / 2);
-  const halfH = Math.floor(height / 2);
+  const gutter = Math.max(16, Math.round(Math.min(width, height) * 0.035));
+  const slotW = Math.floor((width - gutter) / 2);
+  const slotH = Math.floor((height - gutter) / 2);
   const coords = [
     [0, 0],
-    [halfW, 0],
-    [0, halfH],
-    [halfW, halfH],
+    [slotW + gutter, 0],
+    [0, slotH + gutter],
+    [slotW + gutter, slotH + gutter],
   ];
 
   for (let i = 0; i < Math.min(4, payloads.length); i++) {
-    const spec = createQrMatrix(payloads[i], 'L');
-    drawQrMatrixToCanvas(spec, ctx, coords[i][0], coords[i][1], halfW, halfH);
+    const spec = createQrMatrix(payloads[i], 'L', minVersion);
+    drawQrMatrixToCanvas(spec, ctx, coords[i][0], coords[i][1], slotW, slotH);
   }
 }
 
@@ -120,29 +143,33 @@ export function renderQrMatrixToImageData(
 
 export function renderMultiQrToImageData(
   payloads: readonly Uint8Array[],
-  targetSize = 720
+  targetSize = 720,
+  minVersion = 10
 ): { data: Uint8ClampedArray; width: number; height: number } {
-  const half = Math.floor(targetSize / 2);
-  const width = half * 2;
-  const height = half * 2;
+  const gutter = Math.max(16, Math.round(targetSize * 0.035));
+  const slot = Math.floor((targetSize - gutter) / 2);
+  const width = slot * 2 + gutter;
+  const height = width;
   const out = new Uint8ClampedArray(width * height * 4);
   out.fill(255);
 
   const slots = [
     [0, 0],
-    [half, 0],
-    [0, half],
-    [half, half],
+    [slot + gutter, 0],
+    [0, slot + gutter],
+    [slot + gutter, slot + gutter],
   ];
 
   for (let i = 0; i < Math.min(4, payloads.length); i++) {
-    const sub = renderQrMatrixToImageData(createQrMatrix(payloads[i], 'L'), half);
-    const ox = slots[i][0] + Math.floor((half - sub.width) / 2);
-    const oy = slots[i][1] + Math.floor((half - sub.height) / 2);
-    for (let y = 0; y < sub.height; y++) {
+    const sub = renderQrMatrixToImageData(createQrMatrix(payloads[i], 'L', minVersion), slot);
+    const ox = slots[i][0] + Math.max(0, Math.floor((slot - sub.width) / 2));
+    const oy = slots[i][1] + Math.max(0, Math.floor((slot - sub.height) / 2));
+    const copyW = Math.min(sub.width, width - ox);
+    const copyH = Math.min(sub.height, height - oy);
+    for (let y = 0; y < copyH; y++) {
       const dstRow = ((oy + y) * width + ox) * 4;
       const srcRow = y * sub.width * 4;
-      out.set(sub.data.subarray(srcRow, srcRow + sub.width * 4), dstRow);
+      out.set(sub.data.subarray(srcRow, srcRow + copyW * 4), dstRow);
     }
   }
 
