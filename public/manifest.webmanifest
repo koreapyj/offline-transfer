@@ -1,0 +1,18 @@
+{
+  "name": "NearWave",
+  "short_name": "NearWave",
+  "description": "End-to-end encrypted file transfer over screen and sound without network connectivity",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F5F4F0",
+  "theme_color": "#135BEC",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
