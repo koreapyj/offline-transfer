@@ -1,5 +1,6 @@
 import { TaggedDeviceError } from "../audio/audio-engine";
 import { OpticalTier } from "../core/constants";
+import { explainMediaDenial } from "../core/media-diagnostics";
 import {
   inspectMediaEnvironment,
   logError,
@@ -74,6 +75,7 @@ export function requestCombinedCameraAndMicStream(): Promise<MediaStream> {
     return Promise.reject(err);
   }
   logInfo("camera", "Requesting camera + microphone (single prompt)");
+  const t0 = performance.now();
   // Initiate the request first so the gesture's transient activation is consumed here.
   const first = navigator.mediaDevices.getUserMedia({
     audio: RAW_AUDIO,
@@ -107,18 +109,23 @@ export function requestCombinedCameraAndMicStream(): Promise<MediaStream> {
         });
       }
     })
-    .catch((err) => {
+    .catch(async (err) => {
       logError(
         "camera",
         "Combined camera + microphone getUserMedia failed",
         err,
+      );
+      const hint = await explainMediaDenial(
+        err,
+        ["camera", "microphone"],
+        performance.now() - t0,
       );
       throw new TaggedDeviceError(
         "camera",
         err,
         `Camera or microphone permission denied (${errName(err) || "Error"}: ${errMessage(
           err,
-        )}). Allow both camera and microphone access in browser settings, or click "Switch to One-Way Direct" (camera only).`,
+        )}). ${hint || "Allow both camera and microphone access in browser settings."} [build ${__NW_BUILD__}]`,
       );
     });
 }
@@ -130,6 +137,7 @@ function requestCameraOnlyStream(): Promise<MediaStream> {
     return Promise.reject(err);
   }
   logInfo("camera", "Requesting rear camera stream");
+  const t0 = performance.now();
   const first = navigator.mediaDevices.getUserMedia({
     audio: false,
     video: PREFERRED_VIDEO,
@@ -146,14 +154,19 @@ function requestCameraOnlyStream(): Promise<MediaStream> {
       );
       return navigator.mediaDevices.getUserMedia({ audio: false, video: true });
     })
-    .catch((err) => {
+    .catch(async (err) => {
       logError("camera", "Camera getUserMedia failed", err);
+      const hint = await explainMediaDenial(
+        err,
+        ["camera"],
+        performance.now() - t0,
+      );
       throw new TaggedDeviceError(
         "camera",
         err,
         `Camera permission denied (${errName(err) || "Error"}: ${errMessage(
           err,
-        )}). Allow camera access in browser/site settings.`,
+        )}). ${hint || "Allow camera access in browser/site settings."} [build ${__NW_BUILD__}]`,
       );
     });
 }

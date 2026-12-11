@@ -1,8 +1,9 @@
-import { createHash } from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
-import type { Plugin } from 'vite';
-import { defineConfig } from 'vite';
+import { execSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { Plugin } from "vite";
+import { defineConfig } from "vite";
 
 const PROD_CSP = [
   "default-src 'none'",
@@ -16,17 +17,22 @@ const PROD_CSP = [
   "manifest-src 'self'",
   "form-action 'none'",
   "base-uri 'self'",
-].join('; ');
+].join("; ");
 
-function collectFiles(dir: string, rootDir: string, out: string[] = []): string[] {
+function collectFiles(
+  dir: string,
+  rootDir: string,
+  out: string[] = [],
+): string[] {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       collectFiles(fullPath, rootDir, out);
     } else if (entry.isFile()) {
-      const rel = path.relative(rootDir, fullPath).split(path.sep).join('/');
-      if (rel === 'sw.js' || rel === '.nojekyll' || rel.endsWith('.map')) continue;
-      out.push('./' + rel);
+      const rel = path.relative(rootDir, fullPath).split(path.sep).join("/");
+      if (rel === "sw.js" || rel === ".nojekyll" || rel.endsWith(".map"))
+        continue;
+      out.push("./" + rel);
     }
   }
   return out;
@@ -34,36 +40,36 @@ function collectFiles(dir: string, rootDir: string, out: string[] = []): string[
 
 function injectProdCspPlugin(): Plugin {
   return {
-    name: 'nearwave-prod-csp',
-    apply: 'build',
+    name: "nearwave-prod-csp",
+    apply: "build",
     transformIndexHtml(html) {
       const metaTag = `<meta http-equiv="Content-Security-Policy" content="${PROD_CSP}">`;
-      return html.replace('<head>', `<head>\n    ${metaTag}`);
+      return html.replace("<head>", `<head>\n    ${metaTag}`);
     },
   };
 }
 
 function generateCacheOnlySwPlugin(): Plugin {
-  let outDir = 'dist';
+  let outDir = "dist";
   return {
-    name: 'nearwave-cache-only-sw',
-    apply: 'build',
+    name: "nearwave-cache-only-sw",
+    apply: "build",
     configResolved(config) {
       outDir = path.resolve(config.root, config.build.outDir);
     },
     closeBundle() {
       if (!fs.existsSync(outDir)) return;
       const files = collectFiles(outDir, outDir).sort();
-      const precacheUrls = Array.from(new Set(['./', ...files]));
+      const precacheUrls = Array.from(new Set(["./", ...files]));
 
-      const hash = createHash('sha256');
+      const hash = createHash("sha256");
       for (const rel of files) {
-        const clean = rel.replace(/^\.\//, '');
+        const clean = rel.replace(/^\.\//, "");
         const full = path.join(outDir, clean);
         hash.update(rel);
         hash.update(fs.readFileSync(full));
       }
-      const cacheVersion = hash.digest('hex').slice(0, 12);
+      const cacheVersion = hash.digest("hex").slice(0, 12);
 
       const swSource = `/* NearWave Cache-Only Service Worker (build ${cacheVersion}) */
 const CACHE_NAME = 'nearwave-v1-${cacheVersion}';
@@ -126,24 +132,41 @@ self.addEventListener('fetch', (event) => {
 });
 `;
 
-      fs.writeFileSync(path.join(outDir, 'sw.js'), swSource, 'utf8');
+      fs.writeFileSync(path.join(outDir, "sw.js"), swSource, "utf8");
     },
   };
 }
 
+function resolveBuildId(): string {
+  const fromEnv = process.env.GITHUB_SHA;
+  if (fromEnv) return fromEnv.slice(0, 7);
+  try {
+    return execSync("git rev-parse --short HEAD", {
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+      .toString()
+      .trim();
+  } catch {
+    return "dev";
+  }
+}
+
 export default defineConfig({
-  base: './',
+  base: "./",
+  define: {
+    __NW_BUILD__: JSON.stringify(resolveBuildId()),
+  },
   plugins: [injectProdCspPlugin(), generateCacheOnlySwPlugin()],
   worker: {
-    format: 'es',
+    format: "es",
   },
   build: {
-    target: 'es2022',
+    target: "es2022",
     sourcemap: false,
     assetsInlineLimit: 0,
   },
   test: {
-    environment: 'node',
-    include: ['tests/unit/**/*.test.ts'],
+    environment: "node",
+    include: ["tests/unit/**/*.test.ts"],
   },
 });

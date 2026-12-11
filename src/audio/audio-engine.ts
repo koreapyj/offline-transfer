@@ -6,6 +6,7 @@ import {
   logInfo,
   logWarn,
 } from "../core/logger";
+import { explainMediaDenial } from "../core/media-diagnostics";
 
 export class TaggedDeviceError extends Error {
   readonly source: "microphone" | "camera" | "audio-worklet" | "audio-context";
@@ -243,6 +244,7 @@ export class AudioEngine implements ControlAudioTransport {
     }
 
     logInfo("microphone", "Requesting raw microphone stream");
+    const t0 = performance.now();
     try {
       return await navigator.mediaDevices.getUserMedia({
         video: false,
@@ -281,7 +283,7 @@ export class AudioEngine implements ControlAudioTransport {
           throw new TaggedDeviceError(
             "microphone",
             fallbackErr,
-            `Microphone permission denied (${fName}: ${fMsg}). Allow microphone access in browser settings or switch to One-Way Direct mode.`,
+            `Microphone permission denied (${fName}: ${fMsg}). ${(await explainMediaDenial(fallbackErr, ["microphone"], performance.now() - t0)) || "Allow microphone access in browser settings or switch to One-Way Direct mode."} [build ${__NW_BUILD__}]`,
           );
         }
       }
@@ -291,7 +293,7 @@ export class AudioEngine implements ControlAudioTransport {
       throw new TaggedDeviceError(
         "microphone",
         err,
-        `Microphone permission denied (${name || "Error"}: ${errMsg}). Allow microphone access in browser settings or switch to One-Way Direct mode.`,
+        `Microphone permission denied (${name || "Error"}: ${errMsg}). ${(await explainMediaDenial(err, ["microphone"], performance.now() - t0)) || "Allow microphone access in browser settings or switch to One-Way Direct mode."} [build ${__NW_BUILD__}]`,
       );
     }
   }

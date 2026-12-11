@@ -29,7 +29,7 @@ export function renderHeader(role: 'send' | 'receive'): string {
         <img class="nw-brand-mark" src="./icon.svg" alt="NearWave" width="38" height="38" />
         <div class="nw-brand-text">
           <h1>NearWave</h1>
-          <p>Encrypted file transfer over screen and sound</p>
+          <p>Encrypted file transfer over screen and sound <span id="build-id" style="opacity:.55">· build ${__NW_BUILD__}</span></p>
         </div>
       </div>
       <nav class="nw-segmented" aria-label="Transfer direction">
