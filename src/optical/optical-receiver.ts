@@ -183,6 +183,8 @@ export class OpticalReceiver {
   private hintTier: OpticalTier | "auto" = "auto";
   private onFrame: ((ev: OpticalFrameEvent) => void) | null = null;
   private previewReady = false;
+  /** Incremented by stop(); lets an in-flight openPreview() detect cancellation. */
+  private epoch = 0;
 
   constructor(video: HTMLVideoElement) {
     this.video = video;
@@ -208,7 +210,20 @@ export class OpticalReceiver {
     const streamPromise = preacquired
       ? Promise.resolve(preacquired)
       : requestCameraOnlyStream();
-    const stream = await streamPromise;
+    const epoch = this.epoch;
+    let stream: MediaStream;
+    try {
+      stream = await streamPromise;
+    } catch (err) {
+      if (epoch !== this.epoch) throw new Error("Camera request cancelled");
+      throw err;
+    }
+    if (epoch !== this.epoch) {
+      // Cancelled while the permission prompt / camera startup was pending.
+      for (const t of stream.getTracks()) t.stop();
+      logInfo("camera", "Camera stream released (cancelled during startup)");
+      throw new Error("Camera request cancelled");
+    }
 
     if (this.stream && this.stream !== stream) {
       for (const t of this.stream.getTracks()) t.stop();
@@ -243,6 +258,7 @@ export class OpticalReceiver {
     }
 
     const ok = await this.waitForVideoReady(vTrack, 4000);
+    if (epoch !== this.epoch) throw new Error("Camera request cancelled");
     if (!ok) {
       this.stop();
       const err = new Error("No video frames within 4s");
@@ -392,6 +408,7 @@ export class OpticalReceiver {
   }
 
   stop(): void {
+    this.epoch++;
     this.stopDecoding();
     if (this.stream) {
       for (const track of this.stream.getTracks()) track.stop();

@@ -302,6 +302,8 @@ export class TransferSession {
   }
 
   private emit(patch: Partial<SessionSnapshot>): void {
+    // After Cancel, late async callbacks from the aborted run must not touch the UI.
+    if (this.aborted && patch.phase !== "idle") return;
     this.snapshot = { ...this.snapshot, ...patch };
     for (const fn of this.listeners) {
       fn(this.snapshot);

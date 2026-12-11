@@ -315,6 +315,52 @@ async function run() {
     await page.waitForTimeout(300);
     await page.click('#cancel-btn');
 
+    // 5C. Cancel must stick: Receiver Optical Auto (camera live) and Sender Audio Auto (pinging)
+    const assertCancelled = async (label) => {
+      await page.waitForTimeout(5500);
+      const state = await page.evaluate(() => ({
+        setup: Boolean(document.getElementById('start-transfer-btn')),
+        stage: Boolean(document.getElementById('stage-status-text')),
+        liveVideo: Array.from(document.querySelectorAll('video')).some(
+          (v) =>
+            v.srcObject &&
+            v.srcObject.getTracks().some((t) => t.readyState === 'live')
+        ),
+      }));
+      assert(
+        state.setup && !state.stage && !state.liveVideo,
+        `${label}: Cancel did not stick ${JSON.stringify(state)}`
+      );
+    };
+
+    await page.selectOption('#pairing-mode-select', 'auto');
+    await page.click('#start-transfer-btn');
+    await page.waitForFunction(
+      () => (document.getElementById('stage-status-text')?.textContent || '').includes('Camera ready'),
+      null,
+      { timeout: 10000 }
+    );
+    await page.click('#cancel-btn');
+    await assertCancelled('Receiver Optical Auto');
+
+    await page.click('#mode-send');
+    await page.click('#medium-audio');
+    await page.setInputFiles('#file-input', {
+      name: 'cancel-test.bin',
+      mimeType: 'application/octet-stream',
+      buffer: Buffer.from('cancel-test'),
+    });
+    await page.selectOption('#pairing-mode-select', 'auto');
+    await page.click('#start-transfer-btn');
+    await page.waitForFunction(
+      () => (document.getElementById('stage-status-text')?.textContent || '').includes('Waiting for receiver'),
+      null,
+      { timeout: 10000 }
+    );
+    await page.waitForTimeout(1200);
+    await page.click('#cancel-btn');
+    await assertCancelled('Sender Audio Auto');
+
     const pageCspViolations = await page.evaluate(() => window.__nwCspViolations || []);
     cspViolations.push(...pageCspViolations);
 

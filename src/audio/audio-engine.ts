@@ -37,6 +37,15 @@ export class AudioEngine implements ControlAudioTransport {
   private readonly rxListeners = new Set<(samples: Float32Array) => void>();
   private txIdleWaiters: Array<() => void> = [];
   private micOpened = false;
+  private disposed = false;
+
+  isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  private assertNotDisposed(): void {
+    if (this.disposed) throw new Error("AudioEngine disposed");
+  }
 
   get sampleRate(): number {
     return this.ctx?.sampleRate ?? 48000;
@@ -64,7 +73,7 @@ export class AudioEngine implements ControlAudioTransport {
 
   /** Attach a microphone stream that was acquired elsewhere (e.g. combined camera+mic request). */
   attachMicStream(stream: MediaStream): void {
-    if (!this.ctx || !this.workletNode) {
+    if (this.disposed || !this.ctx || !this.workletNode) {
       for (const t of stream.getTracks()) t.stop();
       throw new TaggedDeviceError(
         "audio-worklet",
@@ -86,6 +95,7 @@ export class AudioEngine implements ControlAudioTransport {
   }
 
   async ensureStarted(withMic = false): Promise<void> {
+    this.assertNotDisposed();
     // Initiate AudioContext resume AND getUserMedia synchronously inside the user gesture
     // before awaiting AudioWorklet module loading.
     if (!this.ctx) {
@@ -307,6 +317,8 @@ export class AudioEngine implements ControlAudioTransport {
   }
 
   async play(samples: Float32Array): Promise<void> {
+    // Never resurrect the audio graph after dispose (e.g. user pressed Cancel).
+    this.assertNotDisposed();
     if (!this.workletNode) {
       await this.ensureStarted(false);
     }
@@ -314,7 +326,8 @@ export class AudioEngine implements ControlAudioTransport {
     const donePromise = new Promise<void>((resolve) => {
       this.txIdleWaiters.push(resolve);
     });
-    this.workletNode!.port.postMessage({ type: "tx", samples: copy }, [
+    if (this.disposed || !this.workletNode) return;
+    this.workletNode.port.postMessage({ type: "tx", samples: copy }, [
       copy.buffer,
     ]);
     await donePromise;
@@ -334,6 +347,7 @@ export class AudioEngine implements ControlAudioTransport {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.clearTx();
     this.rxListeners.clear();
     if (this.micSource) {
